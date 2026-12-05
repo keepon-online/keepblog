@@ -114,6 +114,12 @@ func initEngines() {
 						marker:    '^',
 						processor: &scriptDelimiterProcessor{marker: '^', tag: "sup"},
 					}, 400),
+					// 公式排在代码跨度（100）之后：反引号里的 $ 不当定界符
+					util.Prioritized(&mathInlineParser{}, 150),
+				),
+				// 块级公式排在段落（1000）之前
+				parser.WithBlockParsers(
+					util.Prioritized(&mathBlockParser{}, 650),
 				),
 				parser.WithASTTransformers(
 					util.Prioritized(linkAndImageEnhancer{}, 100),
@@ -123,6 +129,7 @@ func initEngines() {
 				html.WithHardWraps(),
 				renderer.WithNodeRenderers(
 					util.Prioritized(&scriptRenderer{}, 500),
+					util.Prioritized(&mathRenderer{}, 500),
 				),
 			),
 			goldmark.WithExtensions(
@@ -146,6 +153,30 @@ type Result struct {
 	HTML  string // 渲染后的正文 HTML
 	TOC   string // 侧边栏目录（<ol>...</ol>），无标题时为空
 	Stats *Info  // 字数/阅读时长统计，content 为空时为 nil
+
+	// HasMath / HasMermaid 标出正文用到了需要前台脚本的语法，文章页据此按需
+	// 加载 KaTeX、mermaid.js；用不到的文章不多下载这些资源。
+	HasMath    bool
+	HasMermaid bool
+}
+
+// contentFlags 扫描解析树，标出需要前台按需加载脚本的语法。
+func contentFlags(doc gast.Node, source []byte) (hasMath, hasMermaid bool) {
+	_ = gast.Walk(doc, func(n gast.Node, entering bool) (gast.WalkStatus, error) {
+		if !entering {
+			return gast.WalkContinue, nil
+		}
+		switch x := n.(type) {
+		case *mathInlineNode, *mathBlockNode:
+			hasMath = true
+		case *gast.FencedCodeBlock:
+			if lang := x.Language(source); len(lang) > 0 && bytes.EqualFold(lang, []byte("mermaid")) {
+				hasMermaid = true
+			}
+		}
+		return gast.WalkContinue, nil
+	})
+	return hasMath, hasMermaid
 }
 
 // Render 一次解析 content，同时产出正文 HTML、侧边栏目录和字数统计。
@@ -168,6 +199,7 @@ func Render(content []byte) *Result {
 	// 目录与统计共享同一次解析。
 	doc := markdown.Parser().Parse(text.NewReader(content))
 	r.Stats = NewStats(doc, content)
+	r.HasMath, r.HasMermaid = contentFlags(doc, content)
 
 	if tree, err := toc.Inspect(doc, content); err != nil {
 		slog.Errorf("md toc inspect fail: %s", err.Error())

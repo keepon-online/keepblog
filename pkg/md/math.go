@@ -1,0 +1,317 @@
+package md
+
+import (
+	"bytes"
+
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
+)
+
+// 公式语法与编辑器预览对齐：$...$ 行内公式，$$...$$ 与 \(...\)、\[...\] 另外的
+// 定界形式；$$ 与 \[ 独占段落时是块级公式。
+//
+// 服务端不计算公式，只把 TeX 源码放进带 data-tex 的占位元素，由前台按需加载的
+// KaTeX 渲染——与编辑器预览用的是同一个渲染器，所见即所得；脚本没加载时显示源码。
+// 此前前台没有公式支持，编辑器里正常的公式在文章页是一串原始的 $ 文本。
+
+var (
+	kindMathInline = ast.NewNodeKind("MathInline")
+	kindMathBlock  = ast.NewNodeKind("MathBlock")
+)
+
+// mathInlineNode 行内公式，tex 为 TeX 源码。
+type mathInlineNode struct {
+	ast.BaseInline
+	tex []byte
+}
+
+func (n *mathInlineNode) Inline() {}
+
+func (n *mathInlineNode) Kind() ast.NodeKind {
+	return kindMathInline
+}
+
+func (n *mathInlineNode) Text(source []byte) []byte {
+	return n.tex
+}
+
+func (n *mathInlineNode) Dump(source []byte, level int) {
+	ast.DumpHelper(n, source, level, nil, nil)
+}
+
+// mathBlockNode 独占段落的块级公式。单行写法（$$x$$）在 Open 阶段就写好 tex；
+// 多行写法由 Continue 逐行收集，Close 时合并。
+type mathBlockNode struct {
+	ast.BaseBlock
+	tex     []byte
+	close   string
+	multiLn bool
+}
+
+func (n *mathBlockNode) Kind() ast.NodeKind {
+	return kindMathBlock
+}
+
+func (n *mathBlockNode) Dump(source []byte, level int) {
+	ast.DumpHelper(n, source, level, nil, nil)
+}
+
+// mathInlineParser 解析行内公式。排在代码跨度（优先级 100）之后，
+// 反引号里的 $ 不会被当成定界符。
+type mathInlineParser struct{}
+
+func (s *mathInlineParser) Trigger() []byte {
+	return []byte{'$', '\\'}
+}
+
+func (s *mathInlineParser) Parse(parent ast.Node, block text.Reader, pc parser.Context) ast.Node {
+	line, _ := block.PeekLine()
+	if len(line) == 0 {
+		return nil
+	}
+	var open, close string
+	switch {
+	case len(line) > 1 && line[0] == '$' && line[1] == '$':
+		open, close = "$$", "$$"
+	case line[0] == '$':
+		open, close = "$", "$"
+	case len(line) > 1 && line[1] == '(':
+		open, close = `\(`, `\)`
+	case len(line) > 1 && line[1] == '[':
+		open, close = `\[`, `\]`
+	default:
+		return nil
+	}
+
+	rest := line[len(open):]
+	// 单个 $ 的定界规则从严，避免把"价格 $5，运费 $3"这类正文当成公式：
+	// 开定界符后不能紧跟空白
+	if open == "$" && (len(rest) == 0 || isASCIISpace(rest[0])) {
+		return nil
+	}
+
+	tex, ok := s.findClose(block, rest, open, close)
+	if !ok {
+		return nil
+	}
+	if len(bytes.TrimSpace(tex)) == 0 {
+		return nil
+	}
+	return &mathInlineNode{tex: tex}
+}
+
+func (s *mathInlineParser) CloseBlock(parent ast.Node, pc parser.Context) {
+	// nothing to do
+}
+
+// findClose 找到闭合定界符并让读取位置停在它之后，返回两者之间的 TeX 源码。
+//
+// 单个 $ 与 \(...\) 只在同一行内配对；$$ 与 \[ 允许跨行（段落里的多行公式），
+// 沿块的后续行继续找，找不到时恢复读取位置。
+func (s *mathInlineParser) findClose(block text.Reader, rest []byte, open, close string) ([]byte, bool) {
+	multiLn := open == "$$" || open == `\[`
+	validate := open == "$"
+
+	if end := indexUnescaped(rest, close); end >= 0 {
+		if !validInlineMath(rest, end, close, validate) {
+			return nil, false
+		}
+		block.Advance(len(open) + end + len(close))
+		return rest[:end], true
+	}
+	if !multiLn {
+		return nil, false
+	}
+
+	startLine, startSeg := block.Position()
+	tex := append([]byte(nil), bytes.TrimRight(rest, " \r\n")...)
+	for {
+		block.AdvanceLine()
+		line, segment := block.PeekLine()
+		if line == nil {
+			break
+		}
+		end := indexUnescaped(line, close)
+		if end < 0 {
+			tex = append(tex, '\n')
+			tex = append(tex, bytes.TrimRight(line, "\r\n")...)
+			continue
+		}
+		if !validInlineMath(line, end, close, validate) {
+			break
+		}
+		lineNum, _ := block.Position()
+		block.SetPosition(lineNum, segment.WithStart(segment.Start+end+len(close)))
+		tex = append(tex, '\n')
+		tex = append(tex, bytes.TrimRight(line[:end], "\r\n")...)
+		return tex, true
+	}
+	block.SetPosition(startLine, startSeg)
+	return nil, false
+}
+
+// validInlineMath 检查闭合定界符两侧：内容非空；单个 $ 时闭定界符前不能是空白、
+// 后不能紧跟数字（"$5 和 $10"不应被配成公式）。
+func validInlineMath(line []byte, end int, close string, strict bool) bool {
+	if end == 0 {
+		return false
+	}
+	if strict {
+		if isASCIISpace(line[end-1]) {
+			return false
+		}
+		if after := line[end+len(close):]; len(after) > 0 && isASCIIDigit(after[0]) {
+			return false
+		}
+	}
+	return true
+}
+
+// mathBlockParser 解析独占段落的 $$ 与 \[：定界符后的内容为空时进入多行模式，
+// 直到以闭合符结尾的行为止；同一行就闭合的按单行公式块处理。
+type mathBlockParser struct{}
+
+func (b *mathBlockParser) Trigger() []byte {
+	return []byte{'$', '\\'}
+}
+
+func (b *mathBlockParser) CanInterruptParagraph() bool {
+	return true
+}
+
+func (b *mathBlockParser) CanAcceptIndentedLine() bool {
+	return false
+}
+
+func (b *mathBlockParser) Open(parent ast.Node, reader text.Reader, pc parser.Context) (ast.Node, parser.State) {
+	pos := pc.BlockOffset()
+	if pos < 0 {
+		return nil, parser.NoChildren
+	}
+	line, _ := reader.PeekLine()
+	var close string
+	switch {
+	case bytes.HasPrefix(line[pos:], []byte("$$")):
+		close = "$$"
+	case bytes.HasPrefix(line[pos:], []byte(`\[`)):
+		close = `\]`
+	default:
+		return nil, parser.NoChildren
+	}
+
+	rest := bytes.TrimRight(line[pos+2:], " \t\r\n")
+	node := &mathBlockNode{close: close}
+	switch {
+	case len(rest) == 0:
+		node.multiLn = true
+	case bytes.Equal(rest, []byte(close)):
+		// 定界符背靠背：空公式块
+	case bytes.HasSuffix(rest, []byte(close)):
+		node.tex = bytes.TrimRight(rest[:len(rest)-len(close)], " \t")
+	default:
+		// 定界符后面有内容且没在同一行闭合：不是公式块，交给段落
+		return nil, parser.NoChildren
+	}
+	return node, parser.NoChildren
+}
+
+func (b *mathBlockParser) Continue(node ast.Node, reader text.Reader, pc parser.Context) parser.State {
+	n := node.(*mathBlockNode)
+	if !n.multiLn {
+		// 单行公式块在 Open 阶段已经完整
+		return parser.Close
+	}
+
+	line, segment := reader.PeekLine()
+	trimmed := bytes.TrimRight(line, " \t\r\n")
+	if bytes.HasSuffix(trimmed, []byte(n.close)) {
+		content := bytes.TrimRight(trimmed[:len(trimmed)-len(n.close)], " \t")
+		if len(content) > 0 {
+			left := len(line) - len(bytes.TrimLeft(line, " \t"))
+			seg := segment.WithStart(segment.Start + left)
+			seg = seg.WithStop(seg.Start + len(content))
+			seg.ForceNewline = true
+			n.Lines().Append(seg)
+		}
+		reader.AdvanceToEOL()
+		return parser.Close
+	}
+
+	seg := segment
+	seg.ForceNewline = true
+	n.Lines().Append(seg)
+	reader.AdvanceToEOL()
+	return parser.Continue | parser.NoChildren
+}
+
+func (b *mathBlockParser) Close(node ast.Node, reader text.Reader, pc parser.Context) {
+	n := node.(*mathBlockNode)
+	if n.multiLn {
+		// 逐行收集的内容每行都带结尾换行，去掉末尾那个
+		n.tex = bytes.TrimRight(n.Lines().Value(reader.Source()), "\n")
+	}
+}
+
+// mathRenderer 把公式渲染成占位元素，源码同时写进 data-tex 与元素内容：
+// KaTeX 脚本到位前（或未启用时）读者看到的是 TeX 源码而不是空白。
+type mathRenderer struct{}
+
+func (r *mathRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+	reg.Register(kindMathInline, r.renderInline)
+	reg.Register(kindMathBlock, r.renderBlock)
+}
+
+func (r *mathRenderer) renderInline(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	n := node.(*mathInlineNode)
+	_, _ = w.WriteString(`<span class="katex-math" data-tex="`)
+	_, _ = w.Write(util.EscapeHTML(n.tex))
+	_, _ = w.WriteString(`">`)
+	_, _ = w.Write(util.EscapeHTML(n.tex))
+	_, _ = w.WriteString(`</span>`)
+	return ast.WalkSkipChildren, nil
+}
+
+func (r *mathRenderer) renderBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	if !entering {
+		return ast.WalkContinue, nil
+	}
+	n := node.(*mathBlockNode)
+	_, _ = w.WriteString(`<div class="katex-display-math" data-tex="`)
+	_, _ = w.Write(util.EscapeHTML(n.tex))
+	_, _ = w.WriteString(`"><code>`)
+	_, _ = w.Write(util.EscapeHTML(n.tex))
+	_, _ = w.WriteString(`</code></div>`)
+	_ = w.WriteByte('\n')
+	return ast.WalkSkipChildren, nil
+}
+
+// indexUnescaped 返回 close 在 b 中第一次出现的位置，前面带奇数个反斜杠
+// （被转义）的出现不算；找不到返回 -1。
+func indexUnescaped(b []byte, close string) int {
+	for i := 0; i+len(close) <= len(b); {
+		j := bytes.Index(b[i:], []byte(close))
+		if j < 0 {
+			return -1
+		}
+		k := i + j
+		backslashes := 0
+		for p := k - 1; p >= 0 && b[p] == '\\'; p-- {
+			backslashes++
+		}
+		if backslashes%2 == 0 {
+			return k
+		}
+		i = k + len(close)
+	}
+	return -1
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t'
+}
