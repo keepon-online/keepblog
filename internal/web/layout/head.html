@@ -39,6 +39,8 @@
     {{end}}
     {{if .canonical}}
     <link href="{{.canonical}}" rel="canonical">
+{{range .preloadScripts}}<link href="{{.}}" rel="preload" as="script">
+{{end}}
     {{end}}
     <meta content="{{.site.Keywords}}" name="keywords">
     <meta content="{{if .posts}}{{.posts.Summary}}{{else if .pagedesc}}{{.pagedesc}}{{else}}{{.site.Description}}{{end}}"

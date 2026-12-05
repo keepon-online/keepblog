@@ -27,6 +27,12 @@
                 pre.dataset.codecopy = '1';
                 return;
             }
+            // mermaid 图表由 post-enhance.js 渲染成图，不加复制按钮
+            var langEl = pre.querySelector('code');
+            if (langEl && /(^|\s)language-mermaid(\s|$)/.test(langEl.className)) {
+                pre.dataset.codecopy = '1';
+                return;
+            }
             pre.dataset.codecopy = '1';
 
             // 若未包裹，创建 code-block-wrap 容器

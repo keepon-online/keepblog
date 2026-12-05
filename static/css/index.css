@@ -6977,6 +6977,20 @@ h1.page-title+.tag-cloud-list {
 
 .mermaid-wrap>svg {
   height: 100%;
+  max-width: 100%;
+}
+
+/* 公式占位：KaTeX 渲染前显示 TeX 源码，渲染后元素内是 KaTeX 输出 */
+.katex-display-math {
+  margin: 0 0 20px;
+  text-align: center;
+  overflow-x: auto;
+}
+
+.katex-display-math code {
+  background: none;
+  padding: 0;
+  color: inherit;
 }
 
 .utterances,

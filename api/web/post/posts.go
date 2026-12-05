@@ -74,10 +74,12 @@ func (h *Handler) Post(c *gin.Context) {
 		seriesPosts, _ = h.Service.PostService.GetSeriesPosts(posts.Series)
 	}
 	c.HTML(http.StatusOK, "post.html", gin.H{
-		"posts":           posts,
-		"content":         rendered.HTML,
-		"toc":             rendered.TOC,
-		"stats":           rendered.Stats,
+		"posts":   posts,
+		"content": rendered.HTML,
+		"toc":     rendered.TOC,
+		"stats":   rendered.Stats,
+		// 正文用到公式 / 图表时提前预加载对应库，见 pkg/md/assets.go
+		"preloadScripts":  rendered.PreloadScripts(),
 		"artalk":          config.Get().Artalk,
 		"site":            site,
 		"canonical":       inpkg.CanonicalURL(site.URL, "/post/"+posts.PostSlug),
