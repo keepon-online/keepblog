@@ -7,6 +7,10 @@
     <meta content="{{.site.Title}}" name="copyright">
     <meta content="telephone=no" name="format-detection">
     <meta content="#ffffff" name="theme-color">
+    {{if .noindex}}
+    <!-- 预览访问（携带 preview_token）：禁止收录与沿链爬取，草稿内容不得进索引 -->
+    <meta name="robots" content="noindex, nofollow">
+    {{end}}
     {{if .posts}}
     <title>{{.posts.Title}} | {{.site.Title}}</title>
     <meta content="article" property="og:type">

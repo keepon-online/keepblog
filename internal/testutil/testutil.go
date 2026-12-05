@@ -122,7 +122,7 @@ func seed(db *gorm.DB) error {
 			PostId: id, Title: title, PostSlug: slug, Author: "测试作者",
 			CoverImage: "cover-" + slug + ".jpg", PostContent: content,
 			Summary: summary, Type: 1, Top: top, WordCount: words,
-			IsPublished: 1, IsDeleted: 0, Status: 1,
+			IsPublished: 1, IsDeleted: 0,
 			CategoryId: cat, CreateTime: t, PubTime: t, LastModifiedTime: t,
 		}
 	}

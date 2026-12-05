@@ -4,8 +4,9 @@ import (
 	"errors"
 	"net/url"
 	"reflect"
-	"strconv"
+	"regexp"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -14,6 +15,7 @@ import (
 	"gitee.com/jieepre/keepblog/internal/model"
 	"gitee.com/jieepre/keepblog/internal/model/request"
 	"gitee.com/jieepre/keepblog/internal/pkg/core"
+	"gitee.com/jieepre/keepblog/internal/pkg/previewtoken"
 	postService "gitee.com/jieepre/keepblog/internal/service/post"
 	"gitee.com/jieepre/keepblog/internal/service/tag"
 	"gitee.com/jieepre/keepblog/pkg"
@@ -22,6 +24,10 @@ import (
 	"gitee.com/jieepre/keepblog/pkg/result"
 	"github.com/gin-gonic/gin"
 )
+
+// previewTokenTTL 预览令牌有效期。够作者核对一遍排版即可，过短会打断
+// 预览节奏，过长则草稿泄露窗口变大。
+const previewTokenTTL = 10 * time.Minute
 
 type Handler struct {
 	*core.Context
@@ -204,6 +210,9 @@ func (h *Handler) SavePost(c *gin.Context) {
 	if !h.checkCategory(c, req.CategoryId) {
 		return
 	}
+	if !h.checkPostSlug(c, strings.TrimSpace(req.PostSlug), 0) {
+		return
+	}
 
 	postObj := req.ToPost()
 	// 优先保留请求中的 Author，若为空则取当前登录用户名，最后兜底为 "佚名"
@@ -238,10 +247,14 @@ func (h *Handler) SavePost(c *gin.Context) {
 	}
 	middleware.ClearPageCache()
 
-	hid, _ := hash.New().HashidsEncode([]int{int(id)})
+	// 回传最终生效的别名：显式指定时即请求值，留空时为服务层补写的 hashids
+	finalSlug := postObj.PostSlug
+	if finalSlug == "" {
+		finalSlug, _ = hash.New().HashidsEncode([]int{int(id)})
+	}
 	result.Ok(c, gin.H{
 		"postId":   id,
-		"postSlug": hid,
+		"postSlug": finalSlug,
 	})
 }
 
@@ -258,6 +271,10 @@ func (h *Handler) UpdatePost(c *gin.Context) {
 		return
 	}
 	if !h.checkCategory(c, req.CategoryId) {
+		return
+	}
+	// 别名唯一性排除本文自身：编辑器原样回传当前别名重存属正常操作，不得误判重复
+	if !h.checkPostSlug(c, strings.TrimSpace(req.PostSlug), req.PostId) {
 		return
 	}
 
@@ -312,30 +329,88 @@ func (h *Handler) UpdatePost(c *gin.Context) {
 	}
 	middleware.ClearPageCache()
 
+	// postSlug 回传最终生效值：请求未携带时为服务层保留的库中原值
+	finalSlug := postObj.PostSlug
+	if finalSlug == "" {
+		finalSlug = old.PostSlug
+	}
 	result.Ok(c, gin.H{
 		"postId":   postObj.PostId,
-		"postSlug": postObj.PostSlug,
+		"postSlug": finalSlug,
 	})
 }
 
+// PublishPost 列表页"发布开关"。请求见 request.PostPublishRequest：
+//   - published 携带时按其值设置 is_published（0 下线 / 1 发布）；
+//   - published 未携带时保持原状态，此时 publishNow 仍可让已发布的定时文章立即可见；
+//   - publishNow 为 true 且文章"当下处于已发布"（published 显式为 1，或未携带但库里
+//     已是已发布）时，同时把 pub_time 置为当前时刻。
 func (h *Handler) PublishPost(c *gin.Context) {
-	var postObj model.Post
-	err := c.ShouldBindJSON(&postObj)
-	if err != nil {
+	var req request.PostPublishRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
 		result.Error(c, "参数错误")
 		return
 	}
-	err = h.Service.PostService.PublishArticle(postObj)
-	if err != nil {
-		result.Error(c, err.Error())
+	// 先读存量行：既校验文章存在，也为通知规则与 publishNow 的
+	// "是否本就处于已发布"判断提供基准
+	var old model.Post
+	if err := global.GORM.Table(model.TPostsTable).
+		Where("post_id", req.PostId).
+		Take(&old).Error; err != nil || old.IsDeleted == 1 {
+		result.Error(c, "文章不存在")
 		return
 	}
-	// 列表页"发布"开关翻到已发布时通知
-	if postObj.IsPublished == 1 {
-		h.notifyPublished(postObj)
+	target := old.IsPublished
+	if req.Published != nil {
+		target = *req.Published
+	}
+	if req.Published != nil && target != old.IsPublished {
+		if err := h.Service.PostService.PublishArticle(model.Post{
+			PostId:      uint64(req.PostId),
+			IsPublished: target,
+		}); err != nil {
+			result.Error(c, err.Error())
+			return
+		}
+	}
+	if target == 1 && req.PublishNow {
+		if err := h.Service.PostService.PublishNow(req.PostId); err != nil {
+			result.Error(c, err.Error())
+			return
+		}
+	}
+	// 通知规则与编辑接口同源：仅在"未发布 → 已发布"翻转时触发
+	if target == 1 && old.IsPublished == 0 {
+		h.notifyPublished(model.Post{PostId: uint64(req.PostId), Title: old.Title, PostSlug: old.PostSlug})
 	}
 	middleware.ClearPageCache()
 	result.Ok(c, nil)
+}
+
+// PreviewToken 为文章签发前台预览令牌（未发布内容在前台主题中的预览入口）。
+// 文章可处于任意状态，但必须存在且未软删除；令牌 TTL 固定 10 分钟。
+func (h *Handler) PreviewToken(c *gin.Context) {
+	var req request.PostPreviewTokenRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		result.Error(c, "参数错误")
+		return
+	}
+	var count int64
+	if err := global.GORM.Table(model.TPostsTable).
+		Where("post_id = ? AND is_deleted = 0", req.PostId).
+		Count(&count).Error; err != nil || count == 0 {
+		result.Error(c, "文章不存在")
+		return
+	}
+	token, err := previewtoken.Sign(uint64(req.PostId), previewTokenTTL)
+	if err != nil {
+		result.Error(c, "签发预览令牌失败")
+		return
+	}
+	result.Ok(c, gin.H{
+		"token":     token,
+		"expiresIn": int(previewTokenTTL.Seconds()),
+	})
 }
 
 func (h *Handler) TopPost(c *gin.Context) {
@@ -369,20 +444,57 @@ func (h *Handler) GetList(c *gin.Context) {
 	result.Ok(c, posts)
 }
 
-func parsePostID(param string) (int, error) {
-	if ids, err := hash.New().HashidsDecode(param); err == nil && len(ids) > 0 {
-		return ids[0], nil
+// checkPostSlug 校验文章别名（编辑器显式传入非空 postSlug 时）：
+// 格式为小写字母/数字/连字符且不以连字符开头结尾、长度 ≤ 80、不得占用后台
+// API 路径字面量（公共 /post/<slug> 与后台路由混淆会造成路由黑洞）、且在全站
+// 唯一（含软删除文章——已删除文章的旧别名不释放，避免复用后搜索引擎把
+// 新文章当作旧页面的替补收录）。失败时写 400 中文提示，返回 false 终止处理。
+func (h *Handler) checkPostSlug(c *gin.Context, slug string, selfPostId uint64) bool {
+	if slug == "" {
+		return true
 	}
-	if id, err := strconv.Atoi(param); err == nil && id > 0 {
-		return id, nil
+	if len(slug) > 80 || !postSlugRegexp.MatchString(slug) {
+		result.Error(c, "别名只能包含小写字母、数字和连字符，且不能用连字符开头或结尾")
+		return false
 	}
-	return 0, errors.New("无效的文章参数")
+	if _, reserved := reservedPostSlugs[slug]; reserved {
+		result.Error(c, "该别名为保留字，请换一个")
+		return false
+	}
+	dup := global.GORM.Table(model.TPostsTable).
+		Where("post_slug = ?", slug)
+	if selfPostId != 0 {
+		dup = dup.Where("post_id <> ?", selfPostId)
+	}
+	var count int64
+	if err := dup.Count(&count).Error; err != nil {
+		result.Error(c, "校验别名失败: "+err.Error())
+		return false
+	}
+	if count > 0 {
+		result.Error(c, "该别名已被占用")
+		return false
+	}
+	return true
+}
+
+// postSlugRegexp 合法别名形态：小写字母/数字组成、可用单个连字符分段。
+var postSlugRegexp = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+// reservedPostSlugs 保留字：后台 /api/v1/site/post 下的固定路由段。公共
+// /post/<slug> 虽是独立前缀，但别名一旦与这些字面量相同，后台按引用跳转
+// （/api/v1/site/post/<ref> 形态的调用方）或未来的路由收敛都会踩到路由冲突，
+// 直接禁止最省心。与 internal/router/admin.go 的 postRouter 保持同步。
+var reservedPostSlugs = map[string]struct{}{
+	"list": {}, "save": {}, "update": {}, "delete": {}, "detail": {},
+	"new": {}, "edit": {}, "preview": {}, "preview-token": {},
+	"random-cover": {}, "update-publish": {}, "update-top": {}, "update-cover": {},
 }
 
 func (h *Handler) DetailPost(c *gin.Context) {
 	param := c.Param("postId")
-	postId, err := parsePostID(param)
-	if err != nil {
+	postId, ok := h.Service.PostService.ResolvePostRef(param)
+	if !ok {
 		result.Error(c, "文章参数无效")
 		return
 	}
@@ -402,12 +514,12 @@ func (h *Handler) DetailPost(c *gin.Context) {
 
 func (h *Handler) DeletePost(c *gin.Context) {
 	param := c.Param("postId")
-	postId, err := parsePostID(param)
-	if err != nil {
+	postId, ok := h.Service.PostService.ResolvePostRef(param)
+	if !ok {
 		result.Error(c, "参数错误")
 		return
 	}
-	err = h.Service.PostService.DeletePost(postId)
+	err := h.Service.PostService.DeletePost(postId)
 	if err != nil {
 		result.Error(c, "删除失败")
 		return
@@ -418,12 +530,12 @@ func (h *Handler) DeletePost(c *gin.Context) {
 
 func (h *Handler) UpdatePostCoverImag(c *gin.Context) {
 	param := c.Param("postId")
-	postId, err := parsePostID(param)
-	if err != nil {
+	postId, ok := h.Service.PostService.ResolvePostRef(param)
+	if !ok {
 		result.Error(c, "参数错误")
 		return
 	}
-	err = h.Service.PostService.UpdatePostCoverImag(postId)
+	err := h.Service.PostService.UpdatePostCoverImag(postId)
 	if err != nil {
 		result.Error(c, "更新失败,请稍后重试")
 		return

@@ -92,6 +92,24 @@ type PostRequest struct {
 	Title      string  `form:"title" json:"title" binding:"max=200"`
 	CategoryId *uint32 `form:"categoryId" json:"categoryId"`
 	Published  *uint8  `form:"published" json:"published"`
+	// State 按派生状态筛选：draft/scheduled/published，其他值不过滤。
+	// 与 Published（is_published 原始开关）可叠加，互不替代。
+	State string `form:"state" json:"state"`
+}
+
+// PostPublishRequest 列表页"发布开关"请求体。published 指针区分"未携带"
+// （保持原状态，publishNow 单独生效）与显式 0/1；publishNow 表示把 pub_time
+// 拉回当前时刻，让定时未到点的文章立即对前台可见。
+type PostPublishRequest struct {
+	PostId     int64  `json:"postId" binding:"required"`
+	Published  *uint8 `json:"published" binding:"omitempty,oneof=0 1"`
+	PublishNow bool   `json:"publishNow"`
+}
+
+// PostPreviewTokenRequest 前台预览令牌签发请求体。只收数字文章 ID，
+// 不做 hashids/slug 引用解析（后台内部接口，前端列表里本就有 postId）。
+type PostPreviewTokenRequest struct {
+	PostId int64 `json:"postId" binding:"required"`
 }
 
 type TopRequest struct {

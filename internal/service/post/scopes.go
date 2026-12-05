@@ -145,6 +145,24 @@ func PostPublishedStatusScope(published *uint8) func(db *gorm.DB) *gorm.DB {
 	}
 }
 
+// PostStateScope 后台列表按派生状态筛选。状态与 GetList 的派生规则同源：
+// draft=未发布；scheduled=定时发布且未到点；published=已发布且到点（复用
+// VisibleWhere/VisibleNow，保证与前台可见性判断完全一致）。其他值不过滤，
+// 与 published 开关、标题/分类筛选可叠加。
+func PostStateScope(state string) func(db *gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		switch state {
+		case "draft":
+			return db.Where("post.is_published = ?", 0)
+		case "scheduled":
+			return db.Where("post.is_published = 1 AND post.pub_time > ?", querybuilder.VisibleNow())
+		case "published":
+			return db.Where(querybuilder.VisibleWhere("post"), querybuilder.VisibleNow())
+		}
+		return db
+	}
+}
+
 // PostCategoryIdScope 根据分类 ID 查询（用于后台筛选）
 func PostCategoryIdScope(categoryId *uint32) func(db *gorm.DB) *gorm.DB {
 	return func(db *gorm.DB) *gorm.DB {

@@ -285,6 +285,13 @@ func postRouter(ctx *core.Context, group *gin.RouterGroup) {
 			Handler:    handler.GetRandomCover,
 			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
 		},
+		{
+			// 前台预览未发布内容的第一步：为草稿/定时文章签发短期预览令牌
+			Method:     http.MethodPost,
+			Path:       "/preview-token",
+			Handler:    handler.PreviewToken,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
 	}
 	RegisterRouter(group, routes)
 }

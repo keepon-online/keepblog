@@ -76,6 +76,10 @@ func (qb *QueryBuilder) WithPublishedStatus(published *uint8) *QueryBuilder {
 	qb.Builder.Scope(PostPublishedStatusScope(published))
 	return qb
 }
+func (qb *QueryBuilder) WithState(state string) *QueryBuilder {
+	qb.Builder.Scope(PostStateScope(state))
+	return qb
+}
 func (qb *QueryBuilder) WithCategoryId(categoryID *uint32) *QueryBuilder {
 	qb.Builder.Scope(PostCategoryIdScope(categoryID))
 	return qb

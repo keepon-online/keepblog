@@ -3,13 +3,17 @@ package model
 const TPostsTable = "post"
 
 type Post struct {
-	PostId          uint64 `json:"postId" gorm:"primaryKey;autoIncrement"`
-	Title           string `json:"title" gorm:"default:''"`
-	PostSlug        string `json:"postSlug" gorm:"default:''"`
-	Author          string `json:"author" gorm:"default:''"`
-	CoverImage      string `json:"coverImage" gorm:"default:''"`
-	PostContent     string `json:"postContent" gorm:"default:''"`
-	PostContentHtml string `json:"postContentHtml" gorm:"default:''"`
+	PostId      uint64 `json:"postId" gorm:"primaryKey;autoIncrement"`
+	Title       string `json:"title" gorm:"default:''"`
+	PostSlug    string `json:"postSlug" gorm:"default:''"`
+	Author      string `json:"author" gorm:"default:''"`
+	CoverImage  string `json:"coverImage" gorm:"default:''"`
+	PostContent string `json:"postContent" gorm:"default:''"`
+	// PostContentHtml 与 Status 是历史遗留的物理列：写入后从未被业务读取。列保留在
+	// 表里（goose 基线的 idx_post_status 仍引用 status，全新库按模型建表时也需要
+	// 这两列），所以模型保留字段，但对 API 隐藏（json:"-"），保存接口也不写入：
+	// 正文 HTML 前台是请求时现渲染的，可见性以 is_published 为准。
+	PostContentHtml string `json:"-" gorm:"default:''"`
 	Summary         string `json:"summary" gorm:"default:''"`
 	Type            uint8  `json:"type" gorm:"default:1"`
 	Top             uint8  `json:"top" gorm:"default:0"`
@@ -17,7 +21,7 @@ type Post struct {
 	WordCount       uint32 `json:"wordCount" gorm:"default:0"`
 	IsPublished     uint8  `json:"published" gorm:"default:0"`
 	IsDeleted       uint8  `json:"isDeleted" gorm:"default:0"`
-	Status          uint8  `json:"status" gorm:"default:0"`
+	Status          uint8  `json:"-" gorm:"default:0"`
 	CreateTime      uint64 `json:"createTime" gorm:"autoCreateTime"`
 	// PubTime 发布时间。不可标 autoUpdateTime：GORM 在 Save 时会把非零值覆盖为
 	// 当前时间，定时发布的未来时间会被冲掉，普通编辑也会悄悄重置发布时间。
@@ -32,6 +36,9 @@ type Post struct {
 	CategoryName string   `json:"categoryName" gorm:"->;-:migration"`
 	TagName      string   `json:"tagName" gorm:"->;-:migration"`
 	Tags         []string `json:"tags" gorm:"-"`
+	// State 列表展示用的派生状态（draft/scheduled/published），由 is_published
+	// 与 pub_time 推导而来，永不落库（gorm:"-"）；写入仍然只看 is_published/pub_time。
+	State string `json:"state" gorm:"-"`
 }
 
 func (Post) TableName() string {

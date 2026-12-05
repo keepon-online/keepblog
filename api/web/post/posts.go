@@ -3,14 +3,13 @@ package post
 import (
 	"net/http"
 	"regexp"
-	"strconv"
 
 	"gitee.com/jieepre/keepblog/config"
 	"gitee.com/jieepre/keepblog/internal/model"
 	"gitee.com/jieepre/keepblog/internal/model/system"
 	inpkg "gitee.com/jieepre/keepblog/internal/pkg"
 	"gitee.com/jieepre/keepblog/internal/pkg/core"
-	"gitee.com/jieepre/keepblog/pkg/hash"
+	"gitee.com/jieepre/keepblog/internal/pkg/previewtoken"
 	"gitee.com/jieepre/keepblog/pkg/md"
 	"github.com/gin-gonic/gin"
 )
@@ -30,22 +29,38 @@ func (h *Handler) renderNotFound(c *gin.Context) {
 }
 
 func (h *Handler) Post(c *gin.Context) {
-	id := c.Param("hashids")
-	var targetPostId int
-	if postIds, err := hash.New().HashidsDecode(id); err == nil && len(postIds) > 0 {
-		targetPostId = postIds[0]
-	} else if n, err := strconv.Atoi(id); err == nil && n > 0 {
-		targetPostId = n
-	} else {
+	ref := c.Param("hashids")
+	targetPostId, ok := h.Service.PostService.ResolvePostRef(ref)
+	if !ok {
 		h.renderNotFound(c)
 		return
 	}
-	posts, _ := h.Service.PostService.GetPost(targetPostId)
+	// 预览模式：携带合法预览令牌且令牌指向本文时，绕过可见性过滤加载任意状态
+	// 的文章且不增加阅读数。令牌缺失/过期/被篡改/与 URL 指向不一致一律按普通
+	// 访问处理（草稿等不可见内容自然走到 404），不向匿名访客泄露任何信息。
+	noindex := false
+	if token := c.Query("preview_token"); token != "" {
+		if pid, valid := previewtoken.Verify(token); valid && pid == uint64(targetPostId) {
+			noindex = true
+		}
+	}
+	var posts *model.Post
+	if noindex {
+		posts, _ = h.Service.PostService.GetPostDetail(targetPostId)
+	} else {
+		posts, _ = h.Service.PostService.GetPost(targetPostId)
+	}
 	// GetPost 对不存在/草稿/未到点定时文章返回零值结构体而非 nil，
 	// 只判 nil 会把空白文章页以 200 渲染出去（软 404）。
-	if posts == nil || posts.PostId == 0 {
+	// 预览路径加载的是任意状态，已删除的文章要在这里单独拦下（令牌签发后文章
+	// 仍可能被删除，令牌在有效期内还没过期）。
+	if posts == nil || posts.PostId == 0 || posts.IsDeleted == 1 {
 		h.renderNotFound(c)
 		return
+	}
+	if noindex {
+		// 预览页是带访问凭证的私有视图，明确要求搜索引擎不收录、不沿链爬取
+		c.Header("X-Robots-Tag", "noindex, nofollow")
 	}
 	// 摘要为空时以正文纯文本兜底：meta description / og / JSON-LD / RSS
 	// 都依赖它，空摘要等于把搜索摘要完全交给搜索引擎自行截取。
@@ -93,6 +108,8 @@ func (h *Handler) Post(c *gin.Context) {
 		"nextPost":        nextPost,
 		"relatedPosts":    relatedPosts,
 		"seriesPosts":     seriesPosts,
+		// 预览访问为 true：head.html 据此输出 robots noindex meta
+		"noindex": noindex,
 	})
 }
 

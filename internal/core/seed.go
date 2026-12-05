@@ -114,18 +114,16 @@ func initData() {
 	hid, _ := hash.New().HashidsEncode([]int{1})
 
 	if err := tx.Save(&model.Post{
-		PostId:          1,
-		Status:          1,
-		CategoryId:      1,
-		PostSlug:        hid,
-		Author:          "佚名",
-		Title:           "MySQL 统计实战：从基础到性能优化",
-		CoverImage:      "https://ts1.tc.mm.bing.net/th/id/R-C.ccd320596cb9b0499c2d9e89079c7990?rik=bo30tkANeNk4Aw&riu=http%3a%2f%2fwww.finebornchina.cn%2fuploads%2fallimg%2f140430%2f1-140430150445413.jpg&ehk=Hjpp13uPkWtPTUVLZH%2f7V3MKAnXYJJNjmjRq1TE136k%3d&risl=&pid=ImgRaw&r=0",
-		PostContent:     welcomePostContent,
-		PostContentHtml: "#这是",
-		Summary:         "MySQL 统计实战：从基础到性能优化",
-		Type:            1,
-		IsPublished:     1,
+		PostId:      1,
+		CategoryId:  1,
+		PostSlug:    hid,
+		Author:      "佚名",
+		Title:       "MySQL 统计实战：从基础到性能优化",
+		CoverImage:  "https://ts1.tc.mm.bing.net/th/id/R-C.ccd320596cb9b0499c2d9e89079c7990?rik=bo30tkANeNk4Aw&riu=http%3a%2f%2fwww.finebornchina.cn%2fuploads%2fallimg%2f140430%2f1-140430150445413.jpg&ehk=Hjpp13uPkWtPTUVLZH%2f7V3MKAnXYJJNjmjRq1TE136k%3d&risl=&pid=ImgRaw&r=0",
+		PostContent: welcomePostContent,
+		Summary:     "MySQL 统计实战：从基础到性能优化",
+		Type:        1,
+		IsPublished: 1,
 	}).Error; err != nil {
 		tx.Rollback()
 		slog.Errorf("初始化Data失败:%s", err.Error())

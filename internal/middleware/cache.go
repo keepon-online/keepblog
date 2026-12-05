@@ -114,6 +114,14 @@ func generateCacheKey(c *gin.Context) string {
 		}
 	}
 
+	// 预览请求永不读写缓存：预览页是绕过可见性过滤的私有视图，若按含
+	// preview_token 的完整 URL 建键，一则草稿内容会滞留共享缓存（Redis 里
+	// 可被其他键空间操作读到），二则令牌过期后同一 URL 仍会命中旧缓存页，
+	// 语义完全错乱。返回空键让中间件直接透传。
+	if strings.Contains(query, "preview_token") {
+		return ""
+	}
+
 	key := fmt.Sprintf("cache:%s", path)
 	if query != "" {
 		key = fmt.Sprintf("%s?%s", key, query)

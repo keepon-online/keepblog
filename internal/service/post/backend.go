@@ -8,6 +8,7 @@ import (
 
 	"gitee.com/jieepre/keepblog/internal/model"
 	"gitee.com/jieepre/keepblog/internal/model/request"
+	"gitee.com/jieepre/keepblog/internal/pkg/querybuilder"
 	"gitee.com/jieepre/keepblog/pkg"
 	"gitee.com/jieepre/keepblog/pkg/hash"
 	"gitee.com/jieepre/keepblog/pkg/md"
@@ -25,10 +26,13 @@ func (service Service) SavePost(content model.Post) (uint64, error) {
 	if err := service.db.Table(model.TPostsTable).Create(&content).Error; err != nil {
 		return content.PostId, errors.New("保存失败: " + err.Error())
 	}
-	hid, _ := hash.New().HashidsEncode([]int{int(content.PostId)})
-	err := service.UpdatePostHashids(hid, content.PostId)
-	if err != nil {
-		return 0, err
+	// 作者显式指定了合法别名时原样保留（处理器已做过格式/保留字/唯一性校验）；
+	// 未指定才沿用历史行为：插入后用 hashids 覆盖 post_slug。
+	if content.PostSlug == "" {
+		hid, _ := hash.New().HashidsEncode([]int{int(content.PostId)})
+		if err := service.UpdatePostHashids(hid, content.PostId); err != nil {
+			return 0, err
+		}
 	}
 	return content.PostId, nil
 }
@@ -45,8 +49,9 @@ func (service Service) UpdatePostHashids(postSlug string, postId uint64) error {
 
 // postUpdateColumns 编辑接口允许覆盖的列。UpdatePost 用 Select 显式圈定写入范围：
 // 旧行为 Save 全列覆盖，请求里缺省的字段会把 summary/cover/series 等清零，
-// 还会把 is_deleted 复位为 0。read_count/top/create_time/is_deleted/
-// post_content_html 等不属于编辑器可编辑范围，永远不在此列。
+// 还会把 is_deleted 复位为 0。read_count/top/create_time/is_deleted 等不属于
+// 编辑器可编辑范围，永远不在此列；post_content_html 与 status 是只写不读的
+// 历史遗留列（见 model.Post 的说明），同样不在此列。
 var postUpdateColumns = []string{
 	"title", "post_slug", "author", "cover_image", "post_content", "summary",
 	"type", "is_published", "pub_time", "category_id", "series", "word_count",
@@ -72,7 +77,10 @@ func (service Service) UpdatePost(obj model.Post) error {
 		if obj.PubTime == 0 {
 			obj.PubTime = old.PubTime
 		}
-		// 2. 保护 post_slug：若请求未传或为空，保留旧 slug；若旧 slug 亦为空，则基于 PostId 重新生成
+		// 2. 保护 post_slug：若请求未传或为空，保留旧 slug；若旧 slug 亦为空，则基于 PostId 重新生成。
+		// 显式传入校验过的新 slug 则照写，旧 URL 随之失效（slug 精确匹配不再命中）；
+		// 例外：旧 slug 恰是 hashids 形态时仍能经解码解析到本文——hashids 是可逆编码，
+		// 这是可接受的预期行为，公共访问路径上还有已发布可见性过滤兜底。
 		if obj.PostSlug == "" {
 			if old.PostSlug != "" {
 				obj.PostSlug = old.PostSlug
@@ -120,6 +128,19 @@ func (service Service) PublishArticle(obj model.Post) error {
 		Where("post_id", obj.PostId).
 		Update("is_published", obj.IsPublished).Error; err != nil {
 		slog.Errorf("更新发布状态失败: %s", err.Error())
+		return errors.New("更新失败: " + err.Error())
+	}
+	return nil
+}
+
+// PublishNow 把文章 pub_time 置为当前时刻。列表页"立即发布"用：定时发布的
+// 文章 is_published 已是 1，单纯翻开关改变不了任何东西，必须把 pub_time 拉回
+// 现在才能立即对前台可见（发布语义不设翻转任务，查询到点自然匹配）。
+func (service Service) PublishNow(postId int64) error {
+	if err := service.db.Table(model.TPostsTable).
+		Where("post_id", postId).
+		Update("pub_time", time.Now().Unix()).Error; err != nil {
+		slog.Errorf("立即发布失败: %s", err.Error())
 		return errors.New("更新失败: " + err.Error())
 	}
 	return nil
@@ -191,6 +212,7 @@ func (service Service) GetList(req request.PostRequest) (*page.Info, error) {
 		WithNotDeleted().
 		WithTitle(req.Title).
 		WithPublishedStatus(req.Published).
+		WithState(req.State).
 		WithCategoryId(req.CategoryId)
 
 	// 关联分类表（使用 join 而不是 left join，因为后台需要显示分类）
@@ -204,6 +226,20 @@ func (service Service) GetList(req request.PostRequest) (*page.Info, error) {
 		WithPagination(pageNum, pageSize).
 		Find(&content); err != nil {
 		return nil, errors.New("查询文章失败: " + err.Error())
+	}
+
+	// 派生状态与列表筛选同源（VisibleNow）：draft=未发布、scheduled=定时未到点、
+	// published=已发布且到点。is_published 只是开关，作者关心的是"现在处于什么状态"。
+	now := querybuilder.VisibleNow()
+	for i := range content {
+		switch {
+		case content[i].IsPublished == 0:
+			content[i].State = "draft"
+		case content[i].PubTime > uint64(now):
+			content[i].State = "scheduled"
+		default:
+			content[i].State = "published"
+		}
 	}
 
 	return page.PaginationInfo(content, pageNum, pageSize, int(total)), nil
