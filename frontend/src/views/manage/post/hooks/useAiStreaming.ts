@@ -32,7 +32,9 @@ export function useAiStreaming() {
   let aiReasoningBuf = "";
   let aiFlushTimer: ReturnType<typeof setTimeout> | null = null;
   let aiAbort: (() => void) | null = null;
-  let aiLastRequest: AIEditRequest | null = null;
+  // 必须是响应式的：抽屉靠 lastRequest.task 决定渲染校对清单还是常规结果。
+  // 曾是普通变量，返回对象时被固化成 null，校对清单界面因此从未渲染过。
+  const aiLastRequest = ref<AIEditRequest | null>(null);
   let aiStartedAt = 0;
 
   const aiHistory = ref<AIHistoryEntry[]>([]);
@@ -143,7 +145,10 @@ export function useAiStreaming() {
       return;
     }
 
-    aiLastRequest = { ...req, model: aiModelChoice.value === "default" ? undefined : aiModelChoice.value };
+    aiLastRequest.value = {
+      ...req,
+      model: aiModelChoice.value === "default" ? undefined : aiModelChoice.value
+    };
     aiTaskLabel.value = options?.label || "AI 助手";
     aiApplyType.value = options?.applyType || "replace-selection";
     aiOriginalSelection.value = options?.selectionText || "";
@@ -159,7 +164,7 @@ export function useAiStreaming() {
     aiReasoningText.value = "";
     aiStartedAt = Date.now();
 
-    aiAbort = streamAIEdit(aiLastRequest, {
+    aiAbort = streamAIEdit(aiLastRequest.value, {
       onDelta: delta => {
         aiResultBuf += delta;
         scheduleFlush();
@@ -186,8 +191,8 @@ export function useAiStreaming() {
   };
 
   const regenAI = () => {
-    if (!aiLastRequest) return;
-    startAiStream(aiLastRequest, {
+    if (!aiLastRequest.value) return;
+    startAiStream(aiLastRequest.value, {
       label: "重新生成",
       applyType: aiApplyType.value,
       selectionText: aiOriginalSelection.value,
@@ -196,7 +201,7 @@ export function useAiStreaming() {
   };
 
   const refineAI = (instruction: string) => {
-    if (!aiLastRequest || !aiResultText.value) return;
+    if (!aiLastRequest.value || !aiResultText.value) return;
     const req: AIEditRequest = {
       task: "refine",
       previous: aiResultText.value,

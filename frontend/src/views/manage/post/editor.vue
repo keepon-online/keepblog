@@ -892,11 +892,17 @@ const {
   applyProofreadItem,
   ignoreProofreadItem,
   applyAllProofreadItems,
-  showHoverCard,
+  onProofreadMouseOver,
   hideHoverCard
-} = useProofreadHighlight(editorRef, proofreadItems, newContent => {
-  ruleForm.value.postContent = newContent;
-});
+} = useProofreadHighlight(
+  editorRef,
+  proofreadItems,
+  newContent => {
+    ruleForm.value.postContent = newContent;
+  },
+  // 续写进行中正文被锁定，此时不采纳校对建议
+  { isLocked: () => inlineStreaming.value }
+);
 
 // ==================== CodeMirror 扩展与键盘交互 ====================
 // 浮动 AI 指令中心 (Cmd+K)
@@ -928,26 +934,6 @@ const openFloatingAiBar = (view: EditorView) => {
   floatingAiBarVisible.value = true;
 };
 
-const handleEditorMouseOver = (event: MouseEvent) => {
-  const target = event.target as HTMLElement | null;
-  if (!target) return;
-  const typoEl = target.closest(
-    ".cm-proofread-typo, .cm-proofread-grammar, .cm-proofread-style"
-  ) as HTMLElement | null;
-
-  if (typoEl) {
-    const id = typoEl.getAttribute("data-proofread-id");
-    const item = proofreadItems.value.find(i => i.id === id);
-    if (item && item.status !== "applied" && item.status !== "ignored") {
-      const rect = typoEl.getBoundingClientRect();
-      showHoverCard(item, {
-        top: rect.bottom + 6,
-        left: Math.max(10, rect.left - 20)
-      });
-    }
-  }
-};
-
 // 注册 CodeMirror 扩展
 config({
   codeMirrorExtensions(extensions) {
@@ -966,8 +952,8 @@ config({
         }
         return false;
       },
-      mouseover(event) {
-        handleEditorMouseOver(event);
+      mouseover(event, view) {
+        onProofreadMouseOver(event, view);
       },
       scroll(event, view) {
         if (slashCommandVisible.value) {
