@@ -224,6 +224,7 @@
                   @input="handleEditorInput"
                 >
                   <template #defToolbars>
+                    <!-- 索引 0：主工具栏的 AI 菜单 -->
                     <AiToolbarMenu
                       v-if="aiEnabled"
                       :visible="aiMenuVisible"
@@ -240,6 +241,24 @@
                       @update:current-model="setAIModel"
                       @send="applyQuickPrompt"
                       @open-templates="openTplDialog"
+                    />
+                    <!-- 索引 1：选中浮层里的 AI 菜单，展开状态与主工具栏相互独立 -->
+                    <AiToolbarMenu
+                      v-if="aiEnabled"
+                      :visible="floatingAiMenuVisible"
+                      v-model:custom-prompt="aiCustomPrompt"
+                      :text-menu="aiMenuData"
+                      :code-menu="aiCodeMenuData"
+                      :model-options="aiModelOptions"
+                      :current-model="aiModelChoice"
+                      :quota-exhausted="aiQuotaExhausted"
+                      :quota-text="aiQuotaText"
+                      @update:visible="(v: boolean) => (floatingAiMenuVisible = v)"
+                      @select="closeFloatingAiMenuThen(onAiMenuClick)"
+                      @select-code="closeFloatingAiMenuThen(onAiCodeMenuClick)"
+                      @update:current-model="setAIModel"
+                      @send="closeFloatingAiMenuThen(applyQuickPrompt)"
+                      @open-templates="closeFloatingAiMenuThen(openTplDialog)"
                     />
                   </template>
                 </MdEditor>
@@ -1099,6 +1118,16 @@ const {
   refreshDecorations
 });
 
+// 选中浮层里的 AI 菜单：与主工具栏共用同一套处理函数，但展开状态各自独立，
+// 触发任一动作后先收起自己
+const floatingAiMenuVisible = ref(false);
+function closeFloatingAiMenuThen<T extends unknown[]>(handler: (...args: T) => void) {
+  return (...args: T) => {
+    floatingAiMenuVisible.value = false;
+    handler(...args);
+  };
+}
+
 function openOutlineDialog() {
   outlineDialogVisible.value = true;
 }
@@ -1238,6 +1267,10 @@ const toolbars: ToolbarNames[] = [
   "code",
   "link",
   "image",
+  // 数字 0 对应 defToolbars 插槽里的第一个组件（AI 下拉菜单）。
+  // 自定义工具栏只有在这里登记索引才会被挂载——v3.1.0 重构时这个索引丢了，
+  // AI 菜单此后一直没渲染出来
+  0,
   "table",
   "mermaid",
   "katex",
@@ -1253,6 +1286,8 @@ const toolbars: ToolbarNames[] = [
   "catalog"
 ];
 
+// 选中文本后浮现的快速工具栏；数字 1 指 defToolbars 插槽里的第二个组件
+// （浮层专用的 AI 菜单实例，展开状态与主工具栏的相互独立）
 const floatingToolbars: ToolbarNames[] = [
   "bold",
   "italic",
@@ -1262,7 +1297,8 @@ const floatingToolbars: ToolbarNames[] = [
   "title",
   "quote",
   "code",
-  "link"
+  "link",
+  1
 ];
 
 const onHtmlChanged = (html: string) => {
