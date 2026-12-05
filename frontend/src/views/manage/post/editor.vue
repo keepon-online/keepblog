@@ -728,7 +728,9 @@ import {
 import "md-editor-v3/lib/style.css";
 import "md-editor-v3/lib/preview.css";
 import { EditorView } from "@codemirror/view";
+import { Annotation, EditorState } from "@codemirror/state";
 import { useDebounceFn } from "@vueuse/core";
+import { ElMessageBox } from "element-plus";
 
 import { getCategoryList } from "@/api/category";
 import { getTagList } from "@/api/tag";
@@ -738,6 +740,7 @@ import { message } from "@/utils/message";
 import { streamAIEdit } from "@/api/ai";
 import { parseProofreadOutput, type ProofreadItem } from "@/utils/proofread";
 import { detectCodeBlock, guessLanguage, wrapCodeFence } from "@/utils/codeBlock";
+import { resolveApplyRange, type DocRange } from "@/utils/textRange";
 
 // Hooks
 import { useDraftHistory } from "./hooks/useDraftHistory";
@@ -913,6 +916,11 @@ const slashFilterText = ref("");
 const ghostTipVisible = ref(false);
 const ghostTipPos = ref({ top: 0, left: 0 });
 
+// 续写流式插入的事务标记与编辑锁：续写进行中只放行带标记的事务，其余改动
+// 文档的操作一律拦截。插入点是裸偏移量，期间一旦有别的编辑就会错位写到别处。
+const inlineChange = Annotation.define<boolean>();
+let inlineStreamLocked = false;
+
 const openFloatingAiBar = (view: EditorView) => {
   if (!aiEnabled.value) return;
   const sel = view.state.selection.main;
@@ -977,6 +985,17 @@ config({
       {
         type: "keyHandler",
         extension: keyHandler
+      },
+      {
+        type: "inlineStreamLock",
+        extension: EditorState.transactionFilter.of(tr => {
+          if (!tr.docChanged || !inlineStreamLocked || tr.annotation(inlineChange)) {
+            return tr;
+          }
+          // 续写期间作者继续输入：视为停止续写，这一次按键被吞掉，之后恢复编辑
+          setTimeout(stopInline, 0);
+          return [];
+        })
       }
     ];
   }
@@ -1023,7 +1042,7 @@ const checkSlashCommand = () => {
 
 const checkGhostTip = useDebounceFn(() => {
   const view = editorRef.value?.getEditorView?.();
-  if (!view || !aiEnabled.value || aiStreaming.value) {
+  if (!view || !aiEnabled.value || aiStreaming.value || inlineStreaming.value) {
     ghostTipVisible.value = false;
     return;
   }
@@ -1050,7 +1069,7 @@ const checkGhostTip = useDebounceFn(() => {
 
 const handleSelectSlashCommand = (cmd: SlashCommandItem) => {
   const view = editorRef.value?.getEditorView?.();
-  if (!view) return;
+  if (!view || blockedByInlineStream()) return;
   const pos = view.state.selection.main.head;
   const line = view.state.doc.lineAt(pos);
 
@@ -1114,12 +1133,23 @@ const inlineReasoning = ref("");
 const inlineUndoable = ref(false);
 let inlineAbort: (() => void) | null = null;
 let inlineInsertedRange: { from: number; to: number } | null = null;
+// 实际写入的续写文本，撤销前用它确认这段内容没被手动改过
+let inlineInsertedText = "";
+
+// 续写进行中时，其它会改写正文或回写选区的操作一律拦下并提示
+function blockedByInlineStream() {
+  if (!inlineStreaming.value) return false;
+  message("AI 续写进行中，请先停止或等待完成", { type: "warning" });
+  return true;
+}
 
 function runContinue() {
   if (aiQuotaExhausted.value) {
     message("今日 AI 调用配额已用完", { type: "warning" });
     return;
   }
+  // Tab 幽灵胶囊与 AI 菜单可能连点：已在续写时不重复发起第二条流
+  if (inlineStreaming.value) return;
   const view = editorRef.value?.getEditorView?.();
   if (!view) return;
 
@@ -1133,6 +1163,8 @@ function runContinue() {
   inlineReasoning.value = "";
   inlineUndoable.value = false;
   inlineInsertedRange = { from: insertPos, to: insertPos };
+  inlineInsertedText = "";
+  inlineStreamLocked = true;
 
   let currentEnd = insertPos;
 
@@ -1150,24 +1182,22 @@ function runContinue() {
         view.dispatch({
           changes: { from: currentEnd, insert: delta },
           selection: { anchor: currentEnd + delta.length },
-          scrollIntoView: true
+          scrollIntoView: true,
+          annotations: inlineChange.of(true)
         });
         currentEnd += delta.length;
+        inlineInsertedText += delta;
         if (inlineInsertedRange) inlineInsertedRange.to = currentEnd;
       },
       onReasoning: r => {
         inlineReasoning.value += r;
       },
       onDone: () => {
-        inlineStreaming.value = false;
-        inlineDoneTip.value = "AI 续写完成";
-        inlineUndoable.value = true;
-        ruleForm.value.postContent = view.state.doc.toString();
+        finishInline("AI 续写完成");
         refreshAIStatus();
       },
       onError: err => {
-        inlineStreaming.value = false;
-        inlineDoneTip.value = "续写失败";
+        finishInline("续写失败");
         message(err || "续写中断", { type: "error" });
       }
     }
@@ -1176,20 +1206,38 @@ function runContinue() {
 
 function stopInline() {
   inlineAbort?.();
+  // 手动停止时已写入的部分保留，同样可以一键撤销
+  finishInline("已停止续写");
+}
+
+// 收尾：解锁编辑器、同步表单，有内容写入才允许撤销
+function finishInline(tip: string) {
   inlineAbort = null;
+  inlineStreamLocked = false;
   inlineStreaming.value = false;
+  inlineDoneTip.value = tip;
+  const view = editorRef.value?.getEditorView?.();
+  if (view) ruleForm.value.postContent = view.state.doc.toString();
+  inlineUndoable.value = !!inlineInsertedRange && inlineInsertedText.length > 0;
 }
 
 function undoInline() {
   const view = editorRef.value?.getEditorView?.();
   if (!view || !inlineInsertedRange) return;
+  const { from, to } = inlineInsertedRange;
+
+  // 续写结束后作者可能又动过这段内容：与写入时不一致就不自动删除
+  if (view.state.sliceDoc(from, to) !== inlineInsertedText) {
+    message("续写内容已被手动修改，无法自动撤销，请手动处理", {
+      type: "warning"
+    });
+    inlineUndoable.value = false;
+    return;
+  }
+
   view.dispatch({
-    changes: {
-      from: inlineInsertedRange.from,
-      to: inlineInsertedRange.to,
-      insert: ""
-    },
-    selection: { anchor: inlineInsertedRange.from }
+    changes: { from, to, insert: "" },
+    selection: { anchor: from }
   });
   ruleForm.value.postContent = view.state.doc.toString();
   inlineUndoable.value = false;
@@ -1201,19 +1249,60 @@ function retryInline() {
   runContinue();
 }
 
+// 把抽屉结果定位到当前文档：无选区时取光标处，有选区时先校验快照是否仍然有效
+function resolveApplyTarget(view, sel: ReturnType<typeof captureSelection>): DocRange | null {
+  if (!aiOriginalSelection.value) {
+    const cursor = sel?.to ?? view.state.doc.length;
+    return { from: cursor, to: cursor };
+  }
+
+  const target = resolveApplyRange(
+    view.state.doc.toString(),
+    aiSelRange.value,
+    aiOriginalSelection.value
+  );
+  if (target.kind === "exact") return target;
+  if (target.kind === "relocated") {
+    message("原选区的位置已变动，已按原文内容重新定位", { type: "info" });
+    return target;
+  }
+
+  ElMessageBox.confirm(
+    "原文在生成期间已被修改，无法定位到原来的选区。是否改为在光标处插入？",
+    "无法定位原选区",
+    {
+      confirmButtonText: "在光标处插入",
+      cancelButtonText: "取消",
+      type: "warning"
+    }
+  )
+    .then(() => {
+      const cursor = captureSelection()?.to ?? view.state.doc.length;
+      const text = aiResultText.value;
+      view.dispatch({
+        changes: { from: cursor, insert: text },
+        selection: { anchor: cursor + text.length },
+        scrollIntoView: true
+      });
+      ruleForm.value.postContent = view.state.doc.toString();
+      aiDrawerVisible.value = false;
+      message("已在光标处插入生成内容", { type: "success" });
+    })
+    .catch(() => {});
+  return null;
+}
+
 // 应用抽屉结果回写选区
 function applyAIResult() {
   const view = editorRef.value?.getEditorView?.();
-  if (!view || !aiResultText.value) return;
+  if (!view || !aiResultText.value || blockedByInlineStream()) return;
 
-  const sel = captureSelection();
-  const targetRange = aiSelRange.value || (sel ? { from: sel.from, to: sel.to } : null);
-  const from = targetRange?.from ?? 0;
-  const to = targetRange?.to ?? 0;
+  const target = resolveApplyTarget(view, captureSelection());
+  if (!target) return;
 
   view.dispatch({
-    changes: { from, to, insert: aiResultText.value },
-    selection: { anchor: from + aiResultText.value.length },
+    changes: { from: target.from, to: target.to, insert: aiResultText.value },
+    selection: { anchor: target.from + aiResultText.value.length },
     scrollIntoView: true
   });
 
@@ -1224,16 +1313,15 @@ function applyAIResult() {
 
 function insertBelowAIResult() {
   const view = editorRef.value?.getEditorView?.();
-  if (!view || !aiResultText.value) return;
+  if (!view || !aiResultText.value || blockedByInlineStream()) return;
 
-  const sel = captureSelection();
-  const targetRange = aiSelRange.value || (sel ? { from: sel.from, to: sel.to } : null);
-  const pos = targetRange?.to ?? view.state.doc.length;
+  const target = resolveApplyTarget(view, captureSelection());
+  if (!target) return;
   const insertText = "\n\n" + aiResultText.value;
 
   view.dispatch({
-    changes: { from: pos, insert: insertText },
-    selection: { anchor: pos + insertText.length },
+    changes: { from: target.to, insert: insertText },
+    selection: { anchor: target.to + insertText.length },
     scrollIntoView: true
   });
 
@@ -1581,6 +1669,7 @@ function handleApplyOutline(payload: {
   title?: string;
   summary?: string;
 }) {
+  if (blockedByInlineStream()) return;
   if (payload.mode === "replace") {
     ruleForm.value.postContent = payload.content;
   } else if (payload.mode === "append") {
@@ -1673,6 +1762,10 @@ const handleImportMdFile = (event: Event) => {
   const target = event.target as HTMLInputElement;
   const file = target.files?.[0];
   if (!file) return;
+  if (blockedByInlineStream()) {
+    target.value = "";
+    return;
+  }
 
   const reader = new FileReader();
   reader.onload = e => {
@@ -1950,6 +2043,12 @@ const initData = async () => {
 
 onMounted(() => {
   initData();
+});
+
+// 离开页面时中止进行中的 AI 流，避免流回调继续写已销毁的编辑器实例
+onBeforeUnmount(() => {
+  stopInline();
+  stopAI();
 });
 </script>
 
