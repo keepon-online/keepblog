@@ -675,6 +675,7 @@ import { type ProofreadItem } from "@/utils/proofread";
 // Hooks
 import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
 import { useMdIO } from "./hooks/useMdIO";
+import { installEditorMarkdownExtensions } from "@/utils/editorMarkdown";
 import { useAiStreaming } from "./hooks/useAiStreaming";
 import { useProofreadHighlight, proofreadStateField } from "./hooks/useProofreadHighlight";
 import { captureSelection } from "./hooks/editorSelection";
@@ -907,7 +908,12 @@ const openFloatingAiBar = (view: EditorView) => {
 };
 
 // 注册 CodeMirror 扩展
+// 提示块与原始 HTML 白名单的预览规则挂在全局配置上：这个版本的 md-editor-v3
+// 只认 config() 里的 markdownItConfig，组件属性会被忽略
 config({
+  markdownItConfig(md) {
+    installEditorMarkdownExtensions(md);
+  },
   codeMirrorExtensions(extensions) {
     const keyHandler = EditorView.domEventHandlers({
       keydown(event, view) {
@@ -1748,6 +1754,62 @@ onBeforeUnmount(() => {
       color: var(--el-color-primary);
     }
   }
+}
+
+/* 预览里的 GitHub 风格提示块与原始 HTML 占位块：规则见 utils/editorMarkdown.ts，
+   样式与前台 index.css 保持一致 */
+:deep(.md-editor-preview .markdown-alert) {
+  margin: 16px 0;
+  padding: 12px 16px 12px 40px;
+  border: none;
+  border-left: 4px solid #57606a;
+  border-radius: 4px;
+  background: rgba(87, 96, 106, 0.06);
+  font-style: normal;
+
+  .markdown-alert-title {
+    margin: 0 0 4px;
+    font-weight: 600;
+  }
+
+  > p {
+    margin: 0;
+  }
+
+  &.markdown-alert-tip {
+    border-color: #2da44e;
+    background: rgba(45, 164, 78, 0.08);
+  }
+
+  &.markdown-alert-important {
+    border-color: #8250df;
+    background: rgba(130, 80, 223, 0.08);
+  }
+
+  &.markdown-alert-warning {
+    border-color: #d4a72c;
+    background: rgba(212, 167, 44, 0.1);
+  }
+
+  &.markdown-alert-caution {
+    border-color: #cf222e;
+    background: rgba(207, 34, 46, 0.08);
+  }
+}
+
+html[data-theme="dark"] :deep(.md-editor-preview .markdown-alert) {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:deep(.md-editor-preview .raw-html-dropped) {
+  display: inline-block;
+  margin: 0 2px;
+  padding: 1px 8px;
+  border: 1px dashed var(--el-border-color);
+  border-radius: 4px;
+  color: var(--el-text-color-placeholder);
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 /* CodeMirror 6 波浪线高亮样式 */
