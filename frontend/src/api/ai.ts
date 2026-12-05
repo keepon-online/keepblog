@@ -1,5 +1,9 @@
 import { http } from "@/utils/http";
 import { getToken, formatToken } from "@/utils/auth";
+import { createAIStreamDispatcher, readSSE } from "@/utils/sse";
+import type { AIStreamHandlers } from "@/utils/sse";
+
+export type { AIStreamHandlers };
 
 type Result = {
   code: number;
@@ -63,14 +67,6 @@ export type AIEditRequest = {
   instruction?: string;
 };
 
-export type AIStreamHandlers = {
-  onDelta?: (text: string) => void;
-  /** 推理模型正文前的思考增量（用于"思考中"展示） */
-  onReasoning?: (text: string) => void;
-  onDone?: (usage?: any) => void;
-  onError?: (message: string) => void;
-};
-
 /** 探测 AI 是否可用（未配置 apiKey 时前端隐藏所有 AI 入口） */
 export const getAIStatus = () => {
   return http.request<Result>("get", "/api/v1/ai/status");
@@ -128,6 +124,8 @@ export const streamAIEdit = (
 ): (() => void) => {
   const controller = new AbortController();
   const base = resolveBaseURL();
+  // 终态回调只触发一次：done/error 之后停止读取，流意外结束按完成处理
+  const dispatcher = createAIStreamDispatcher(handlers);
 
   (async () => {
     try {
@@ -154,48 +152,17 @@ export const streamAIEdit = (
         } catch {
           /* 非 JSON 保持默认消息 */
         }
-        handlers.onError?.(message);
+        dispatcher.fail(message);
         return;
       }
 
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        // SSE 事件以空行分隔；按块切出完整事件再解析，半包留在 buffer
-        const blocks = buffer.split("\n\n");
-        buffer = blocks.pop() ?? "";
-        for (const block of blocks) {
-          for (const line of block.split("\n")) {
-            if (!line.startsWith("data:")) continue;
-            let evt: any;
-            try {
-              evt = JSON.parse(line.slice(5).trim());
-            } catch {
-              continue;
-            }
-            if (evt.type === "delta" && typeof evt.content === "string") {
-              handlers.onDelta?.(evt.content);
-            } else if (evt.type === "reasoning" && typeof evt.content === "string") {
-              handlers.onReasoning?.(evt.content);
-            } else if (evt.type === "done") {
-              handlers.onDone?.(evt.usage);
-            } else if (evt.type === "error") {
-              handlers.onError?.(evt.message || "生成失败");
-            }
-          }
-        }
-      }
-      handlers.onDone?.();
+      await readSSE(resp.body, dispatcher.onEvent);
+      // 服务端正常结束但没有显式 done 事件
+      dispatcher.end();
     } catch (e: any) {
       if (e?.name === "AbortError") return; // 主动停止不算错误
       const detail = e?.message ? `${e.message}` : "网络错误（无法连接服务）";
-      handlers.onError?.(detail);
+      dispatcher.fail(detail);
     }
   })();
 
