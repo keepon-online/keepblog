@@ -43,6 +43,24 @@ func (service Service) UpdatePostHashids(postSlug string, postId uint64) error {
 	return nil
 }
 
+// postUpdateColumns 编辑接口允许覆盖的列。UpdatePost 用 Select 显式圈定写入范围：
+// 旧行为 Save 全列覆盖，请求里缺省的字段会把 summary/cover/series 等清零，
+// 还会把 is_deleted 复位为 0。read_count/top/create_time/is_deleted/
+// post_content_html 等不属于编辑器可编辑范围，永远不在此列。
+var postUpdateColumns = []string{
+	"title", "post_slug", "author", "cover_image", "post_content", "summary",
+	"type", "is_published", "pub_time", "category_id", "series", "word_count",
+}
+
+// randomCover 取随机封面：Pixabay 失败（未配置 key、接口异常）时回退到内置壁纸，
+// 不把空串写进 cover_image 抹掉作者已选封面。
+func randomCover() string {
+	if img := pkg.GetPixabayImage(); img != "" {
+		return img
+	}
+	return pkg.CoverImage()
+}
+
 // UpdatePost 更新文章
 func (service Service) UpdatePost(obj model.Post) error {
 	var old model.Post
@@ -84,7 +102,12 @@ func (service Service) UpdatePost(obj model.Post) error {
 	}
 
 	obj.WordCount = uint32(md.CountWords([]byte(obj.PostContent)))
-	if err := service.db.Table(model.TPostsTable).Save(&obj).Error; err != nil {
+	// 显式列更新：只覆盖 postUpdateColumns 里的列，未选中的列（阅读量、置顶、
+	// 软删除标记、创建时间、正文 HTML 等）保持原值，不再被 Save 全列覆盖
+	if err := service.db.Table(model.TPostsTable).
+		Where("post_id", obj.PostId).
+		Select(postUpdateColumns).
+		Updates(&obj).Error; err != nil {
 		slog.Errorf("更新文章失败: %s", err.Error())
 		return errors.New("更新失败: " + err.Error())
 	}
@@ -127,7 +150,7 @@ func (service Service) DeletePost(postId int) error {
 func (service Service) UpdatePostCoverImag(postId int) error {
 	if err := service.db.Table(model.TPostsTable).
 		Where("post_id", postId).
-		Update("cover_image", pkg.GetPixabayImage()).Error; err != nil {
+		Update("cover_image", randomCover()).Error; err != nil {
 		slog.Errorf("更新封面失败: %s", err.Error())
 		return errors.New("更新封面失败: " + err.Error())
 	}
@@ -150,7 +173,7 @@ func (service Service) UpdatePostAllCoverImag() error {
 	for _, post := range content {
 		service.db.Table(model.TPostsTable).
 			Where("post_id", post.PostId).
-			Update("cover_image", pkg.GetPixabayImage())
+			Update("cover_image", randomCover())
 	}
 
 	return nil

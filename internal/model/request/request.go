@@ -1,5 +1,87 @@
 package request
 
+import (
+	"strings"
+
+	"gitee.com/jieepre/keepblog/internal/model"
+)
+
+// PostSaveRequest 新建/更新文章的请求体。此前直接把 JSON 绑到 model.Post，任何字段
+// 都照单全收；这里收口为"编辑器可编辑字段"白名单 + 校验规则，其余列（阅读量、置顶、
+// 软删除标记、创建时间等）不再由保存接口写入。置顶属于列表页独立操作，走 update-top
+// 接口，故意不在本结构体内。
+type PostSaveRequest struct {
+	PostId      uint64 `json:"postId"`
+	Title       string `json:"title" binding:"required,min=1,max=200"`
+	PostSlug    string `json:"postSlug" binding:"omitempty,max=80"`
+	Author      string `json:"author" binding:"max=100"`
+	PostContent string `json:"postContent" binding:"required,min=1"`
+	CategoryId  uint32 `json:"categoryId" binding:"required"`
+
+	// 指针字段区分"未携带"（nil：更新时保留库中原值）与"显式传值"（含空串 / 0）。
+	// 清空封面是编辑器的既有功能——留空即前台星空流星效果，不能被当成未携带；
+	// published 指向 0 才是明确要求取消发布。
+	CoverImage *string `json:"coverImage" binding:"omitempty,max=500"`
+	Summary    *string `json:"summary" binding:"omitempty,max=500"`
+	Series     *string `json:"series" binding:"omitempty,max=50"`
+	Type       *uint8  `json:"type" binding:"omitempty,oneof=0 1"`
+	Published  *uint8  `json:"published" binding:"omitempty,oneof=0 1"`
+	PubTime    *uint64 `json:"pubTime"`
+	// Tags 为 nil 表示未携带（更新时保留原有标签关联），空切片表示清空标签
+	Tags []string `json:"tags" binding:"max=20,dive,max=30"`
+}
+
+// ToPost 把请求体映射为 model.Post，只填充编辑器可编辑字段；指针字段非 nil 才展开。
+func (r *PostSaveRequest) ToPost() model.Post {
+	post := model.Post{
+		PostId:      r.PostId,
+		Title:       strings.TrimSpace(r.Title),
+		PostSlug:    strings.TrimSpace(r.PostSlug),
+		Author:      r.Author,
+		PostContent: r.PostContent,
+		CategoryId:  r.CategoryId,
+	}
+	if r.CoverImage != nil {
+		post.CoverImage = *r.CoverImage
+	}
+	if r.Summary != nil {
+		post.Summary = *r.Summary
+	}
+	if r.Series != nil {
+		post.Series = strings.TrimSpace(*r.Series)
+	}
+	if r.Type != nil {
+		post.Type = *r.Type
+	}
+	if r.Published != nil {
+		post.IsPublished = *r.Published
+	}
+	if r.PubTime != nil {
+		post.PubTime = *r.PubTime
+	}
+	return post
+}
+
+// FillOmitted 用库中原值补上请求未携带的可清空字段。服务层按显式列更新、零值会
+// 写库，所以"没带"必须在写库前还原；显式传空串则是作者要清空，原样保留。
+func (r *PostSaveRequest) FillOmitted(post *model.Post, old model.Post) {
+	if r.CoverImage == nil {
+		post.CoverImage = old.CoverImage
+	}
+	if r.Summary == nil {
+		post.Summary = old.Summary
+	}
+	if r.Series == nil {
+		post.Series = old.Series
+	}
+	if r.Type == nil {
+		post.Type = old.Type
+	}
+	if r.Published == nil {
+		post.IsPublished = old.IsPublished
+	}
+}
+
 type PageRequest struct {
 	PageNum  int `form:"pageNum" json:"pageNum"`
 	PageSize int `form:"pageSize" json:"pageSize" binding:"max=100"`

@@ -11,6 +11,7 @@ import (
 	"gitee.com/jieepre/keepblog/internal/cache"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gookit/slog"
 )
 
 // CacheMiddleware 缓存中间件
@@ -126,4 +127,13 @@ func generateCacheKey(c *gin.Context) string {
 // ClearCacheByPattern 清除匹配模式的缓存
 func ClearCacheByPattern(pattern string) error {
 	return cache.DeletePattern(pattern)
+}
+
+// ClearPageCache 清空全部页面缓存（page:* 前缀）。首页/归档/标签/分类/RSS/sitemap
+// 都依赖文章数据，按路径精确失效不现实，文章任何写操作后整类失效；TTL 最长 1 小时，
+// 代价很小。Redis 未启用时 DeletePattern 是空操作。
+func ClearPageCache() {
+	if err := ClearCacheByPattern("page:*"); err != nil {
+		slog.Warnf("清空页面缓存失败: %s", err.Error())
+	}
 }
