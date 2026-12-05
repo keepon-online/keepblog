@@ -1,8 +1,10 @@
 package post
 
 import (
+	"encoding/json"
 	"net/http"
 	"regexp"
+	"strings"
 
 	"gitee.com/jieepre/keepblog/config"
 	"gitee.com/jieepre/keepblog/internal/model"
@@ -57,6 +59,30 @@ func (h *Handler) Post(c *gin.Context) {
 	if posts == nil || posts.PostId == 0 || posts.IsDeleted == 1 {
 		h.renderNotFound(c)
 		return
+	}
+	// 预览要呈现的是作者"此刻看到的编辑器"，不是上次保存的结果：文章有工作
+	// 草稿时以草稿载荷覆盖渲染副本。只改内存副本，文章行与分类归属（categoryId
+	// 决定分类页收录，作者尚未定稿的选择不生效）都不受影响；slug 也不覆盖，
+	// canonical 仍指向文章自身的正式地址。
+	if noindex {
+		if draft, _, draftErr := h.Service.PostService.GetDraft(posts.PostId); draftErr == nil && draft != nil && draft.Payload != "" {
+			var payload model.PostPayload
+			if err := json.Unmarshal([]byte(draft.Payload), &payload); err == nil {
+				draftView := *posts
+				if strings.TrimSpace(payload.Title) == "" {
+					draftView.Title = "未命名草稿"
+				} else {
+					draftView.Title = payload.Title
+				}
+				draftView.PostContent = payload.PostContent
+				draftView.Summary = payload.Summary
+				draftView.CoverImage = payload.CoverImage
+				draftView.Series = payload.Series
+				draftView.Type = payload.Type
+				draftView.Tags = payload.Tags
+				posts = &draftView
+			}
+		}
 	}
 	if noindex {
 		// 预览页是带访问凭证的私有视图，明确要求搜索引擎不收录、不沿链爬取

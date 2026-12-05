@@ -26,19 +26,28 @@ func TestRunCreatesSchemaAndIsIdempotent(t *testing.T) {
 	}
 
 	var count int
-	if err := db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('post', 'category', 'system_notice')").Scan(&count).Error; err != nil {
+	if err := db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('post', 'category', 'system_notice', 'post_draft', 'post_revision')").Scan(&count).Error; err != nil {
 		t.Fatalf("inspect schema: %v", err)
 	}
-	if count != 3 {
-		t.Fatalf("created table count = %d, want 3", count)
+	if count != 5 {
+		t.Fatalf("created table count = %d, want 5", count)
+	}
+
+	// post 表必须带乐观锁版本列（全新库由 AutoMigrate 按模型建出）
+	var versionCol int64
+	if err := db.Raw("SELECT COUNT(1) FROM pragma_table_info('post') WHERE name = 'version'").Scan(&versionCol).Error; err != nil {
+		t.Fatalf("inspect post version column: %v", err)
+	}
+	if versionCol != 1 {
+		t.Errorf("post.version 列存在性 = %d, want 1", versionCol)
 	}
 
 	var version int64
 	if err := db.Raw("SELECT version_id FROM goose_db_version WHERE is_applied = 1 ORDER BY version_id DESC LIMIT 1").Scan(&version).Error; err != nil {
 		t.Fatalf("inspect goose version: %v", err)
 	}
-	if version != 20260821000100 {
-		t.Errorf("migration version = %d, want 20260821000100", version)
+	if version != 20261205000100 {
+		t.Errorf("migration version = %d, want 20261205000100", version)
 	}
 }
 
@@ -69,6 +78,48 @@ func TestRunPreservesExistingData(t *testing.T) {
 	}
 	if title != "legacy" {
 		t.Errorf("legacy title = %q, want legacy", title)
+	}
+
+	// 旧库补列：post.version 必须就位且存量行版本从 0 起算
+	var versionCol int64
+	if err := db.Raw("SELECT COUNT(1) FROM pragma_table_info('post') WHERE name = 'version'").Scan(&versionCol).Error; err != nil {
+		t.Fatalf("inspect post version column: %v", err)
+	}
+	if versionCol != 1 {
+		t.Errorf("post.version 列存在性 = %d, want 1", versionCol)
+	}
+	var legacyVersion int64
+	if err := db.Raw("SELECT version FROM post WHERE post_id = 7").Scan(&legacyVersion).Error; err != nil {
+		t.Fatalf("read legacy version: %v", err)
+	}
+	if legacyVersion != 0 {
+		t.Errorf("legacy version = %d, want 0（存量行从 0 起算）", legacyVersion)
+	}
+
+	// 旧库补表：草稿与版本历史两张表必须在迁移后存在
+	var tableCount int
+	if err := db.Raw("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('post_draft', 'post_revision')").Scan(&tableCount).Error; err != nil {
+		t.Fatalf("inspect draft/revision tables: %v", err)
+	}
+	if tableCount != 2 {
+		t.Errorf("draft/revision table count = %d, want 2", tableCount)
+	}
+}
+
+// TestEnsurePostVersionColumn 版本列补齐幂等：新库已由 AutoMigrate 建列，
+// 重复执行 ensurePostVersionColumn 不报错。
+func TestEnsurePostVersionColumn(t *testing.T) {
+	db := openMigrationDB(t)
+	if err := Run(db); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	var exists int64
+	db.Raw("SELECT COUNT(1) FROM pragma_table_info('post') WHERE name = 'version'").Scan(&exists)
+	if exists != 1 {
+		t.Fatalf("version 列存在性 = %d, want 1", exists)
+	}
+	if err := ensurePostVersionColumn(db); err != nil {
+		t.Errorf("重复执行 ensurePostVersionColumn 报错: %v", err)
 	}
 }
 

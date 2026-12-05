@@ -3,6 +3,7 @@ package post
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	"gitee.com/jieepre/keepblog/global"
@@ -196,4 +197,45 @@ func TestUpdatePost_SlugChangeAndSelfAllowed(t *testing.T) {
 	if _, ok := resolve("hashids-exception"); !ok {
 		t.Error("新别名应可解析")
 	}
+}
+
+// TestUpdatePost_UnchangedAutoSlugAccepted 编辑器原样回传当前别名属于"没有改动"：
+// 系统自动生成的别名是含大写字母的 hashids，不满足自定义别名的格式规则，不豁免的话
+// 所有自动别名的存量文章点一次"更新"都会被拒绝。
+func TestUpdatePost_UnchangedAutoSlugAccepted(t *testing.T) {
+	r, handler, cleanup := setupTestRouter(t)
+	defer cleanup()
+	setupHandlerRoutes(r, handler)
+
+	// 不带别名新建：服务端按 hashids 生成（大小写混合）
+	w := doJSON(r, http.MethodPost, "/save", map[string]any{
+		"title": "自动别名文章", "postContent": "原文", "categoryId": 1,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("新建: HTTP Status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var created savePayload
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatalf("解析新建响应失败: %v", err)
+	}
+	auto := created.Payload.PostSlug
+	if !strings.ContainsAny(auto, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+		t.Fatalf("自动别名应是大写小写混合的 hashids 才能覆盖本场景, got %q", auto)
+	}
+
+	// 原样回传当前别名：必须成功
+	w = doJSON(r, http.MethodPut, "/update", map[string]any{
+		"postId": created.Payload.PostId, "title": "自动别名文章", "postContent": "原文（改）",
+		"categoryId": 1, "postSlug": auto,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("原样回传当前别名被拒: HTTP Status = %d, body = %s", w.Code, w.Body.String())
+	}
+
+	// 带空格等非法字符的"新"别名照样拒绝
+	w = doJSON(r, http.MethodPut, "/update", map[string]any{
+		"postId": created.Payload.PostId, "title": "自动别名文章", "postContent": "原文",
+		"categoryId": 1, "postSlug": "Bad Slug",
+	})
+	assertSaveFailed(t, w, "非法新别名", "别名只能包含小写字母、数字和连字符，且不能用连字符开头或结尾")
 }

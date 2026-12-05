@@ -67,6 +67,8 @@ func NewTestDB(t *testing.T) *gorm.DB {
 			&model.About{},
 			&model.User{},
 			&model.Music{},
+			&model.PostDraft{},
+			&model.PostRevision{},
 			&system.AccessLog{},
 			&system.WebSite{},
 			&system.LoginLog{},

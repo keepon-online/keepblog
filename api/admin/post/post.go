@@ -11,6 +11,7 @@ import (
 	"gorm.io/gorm"
 
 	"gitee.com/jieepre/keepblog/global"
+	apperrors "gitee.com/jieepre/keepblog/internal/errors"
 	"gitee.com/jieepre/keepblog/internal/middleware"
 	"gitee.com/jieepre/keepblog/internal/model"
 	"gitee.com/jieepre/keepblog/internal/model/request"
@@ -210,7 +211,7 @@ func (h *Handler) SavePost(c *gin.Context) {
 	if !h.checkCategory(c, req.CategoryId) {
 		return
 	}
-	if !h.checkPostSlug(c, strings.TrimSpace(req.PostSlug), 0) {
+	if !h.checkPostSlug(c, strings.TrimSpace(req.PostSlug), 0, "") {
 		return
 	}
 
@@ -233,7 +234,17 @@ func (h *Handler) SavePost(c *gin.Context) {
 		}
 		id = pid
 		// 文章与标签关联要么同时落库、要么都不落库
-		return replacePostTags(tx, pid, normalizeTags(req.Tags), false)
+		if err := replacePostTags(tx, pid, normalizeTags(req.Tags), false); err != nil {
+			return err
+		}
+		// 新建也是一次显式保存，同样留下版本快照（请求的 version 字段在新建时被忽略，
+		// 版本从 0 起算）。快照的生效别名 = 显式别名或服务层补写的 hashids。
+		slug := postObj.PostSlug
+		if slug == "" {
+			slug, _ = hash.New().HashidsEncode([]int{int(pid)})
+		}
+		return postService.NewPostService(tx).RecordRevision(pid, revisionPayload(postObj, slug, normalizeTags(req.Tags)),
+			model.RevisionKindSave, 0, c.GetString("username"), true)
 	})
 	if err != nil {
 		result.Error(c, err.Error())
@@ -255,7 +266,24 @@ func (h *Handler) SavePost(c *gin.Context) {
 	result.Ok(c, gin.H{
 		"postId":   id,
 		"postSlug": finalSlug,
+		"version":  uint64(0),
 	})
+}
+
+// revisionPayload 汇总一次保存后的生效可编辑字段，作为版本快照的载荷。
+// 指针字段在调用前已由 FillOmitted 展开为库中原值，这里只做字段搬运。
+func revisionPayload(post model.Post, slug string, tags []string) model.PostPayload {
+	return model.PostPayload{
+		Title:       post.Title,
+		PostContent: post.PostContent,
+		Summary:     post.Summary,
+		Tags:        tags,
+		CategoryId:  post.CategoryId,
+		CoverImage:  post.CoverImage,
+		Series:      post.Series,
+		Type:        post.Type,
+		PostSlug:    slug,
+	}
 }
 
 func (h *Handler) UpdatePost(c *gin.Context) {
@@ -271,10 +299,6 @@ func (h *Handler) UpdatePost(c *gin.Context) {
 		return
 	}
 	if !h.checkCategory(c, req.CategoryId) {
-		return
-	}
-	// 别名唯一性排除本文自身：编辑器原样回传当前别名重存属正常操作，不得误判重复
-	if !h.checkPostSlug(c, strings.TrimSpace(req.PostSlug), req.PostId) {
 		return
 	}
 
@@ -295,17 +319,39 @@ func (h *Handler) UpdatePost(c *gin.Context) {
 		return
 	}
 
+	// 别名校验要在读到存量行之后做：编辑器原样回传当前别名属于"没有改动"，直接放行。
+	// 系统自动生成的别名是 hashids（含大写字母），不满足自定义别名的格式规则——
+	// 不豁免的话，所有自动别名的存量文章点一次"更新"都会被 400 拒绝。
+	// 真正改了别名才按规则校验，唯一性排除本文自身。
+	if !h.checkPostSlug(c, strings.TrimSpace(req.PostSlug), req.PostId, old.PostSlug) {
+		return
+	}
+
 	// 请求没带的字段保留库中原值（显式传空串才是清空）
 	req.FillOmitted(&postObj, old)
 
+	// 乐观锁基准：请求携带 version 时以其为准，未携带则以当前库中版本推进
+	// （旧客户端与其他调用方不受校验约束）。check-and-set 在事务内原子执行，
+	// 版本已被他人推进时整个事务回滚并以 409 冲突响应。
+	expectedVersion := old.Version
+	if req.Version != nil {
+		expectedVersion = *req.Version
+	}
+	username := c.GetString("username")
+
 	err := global.GORM.Transaction(func(tx *gorm.DB) error {
-		if err := postService.NewPostService(tx).UpdatePost(postObj); err != nil {
+		svc := postService.NewPostService(tx)
+		// 先原子推进版本再写内容列：冲突时内容尚未写入，回滚即干净退出
+		if err := svc.BumpVersionWithCheck(req.PostId, expectedVersion); err != nil {
+			return err
+		}
+		if err := svc.UpdatePost(postObj); err != nil {
 			return err
 		}
 		// 服务层 UpdatePost 会把 0 的发布状态还原为旧值（直调服务层的调用方
 		// 依赖该保护），显式要求取消发布时在同一事务内补一次定向更新
 		if req.Published != nil && *req.Published == 0 && old.IsPublished != 0 {
-			if err := postService.NewPostService(tx).PublishArticle(model.Post{
+			if err := svc.PublishArticle(model.Post{
 				PostId:      req.PostId,
 				IsPublished: 0,
 			}); err != nil {
@@ -313,12 +359,37 @@ func (h *Handler) UpdatePost(c *gin.Context) {
 			}
 		}
 		// Tags 为 nil 表示请求没带标签：保留原有标签关联
-		if req.Tags == nil {
-			return nil
+		if req.Tags != nil {
+			if err := replacePostTags(tx, req.PostId, normalizeTags(req.Tags), true); err != nil {
+				return err
+			}
 		}
-		return replacePostTags(tx, req.PostId, normalizeTags(req.Tags), true)
+		// 版本快照记录本次保存的生效内容：请求展开值 + 未携带字段保留的库中原值。
+		// Tags 传 nil 让服务层按文章当前标签补齐（请求未携带时关联未被改动）。
+		// CAS 刚把版本从 expectedVersion 推进到 expectedVersion+1，快照记录新版本。
+		var revTags []string
+		if req.Tags != nil {
+			revTags = normalizeTags(req.Tags)
+		}
+		effectiveSlug := postObj.PostSlug
+		if effectiveSlug == "" {
+			effectiveSlug = old.PostSlug
+		}
+		if err := svc.RecordRevision(req.PostId, revisionPayload(postObj, effectiveSlug, revTags),
+			model.RevisionKindSave, expectedVersion+1, username, true); err != nil {
+			return err
+		}
+		// 显式保存后工作草稿即告作废：它承载的是"尚未保存的修改"，这次保存已经把
+		// 内容落库，再留着会让下次进入编辑器误提示"有未发布的修改"
+		return svc.DeleteDraft(req.PostId)
 	})
 	if err != nil {
+		var conflict *postService.VersionConflictError
+		if errors.As(err, &conflict) {
+			// 409 冲突：metadata 带回库中当前版本，前端据此 reload
+			result.Fail(c, apperrors.Conflict(conflict.Error()).WithMetadata("currentVersion", conflict.CurrentVersion))
+			return
+		}
 		result.Error(c, err.Error())
 		return
 	}
@@ -337,6 +408,7 @@ func (h *Handler) UpdatePost(c *gin.Context) {
 	result.Ok(c, gin.H{
 		"postId":   postObj.PostId,
 		"postSlug": finalSlug,
+		"version":  expectedVersion + 1,
 	})
 }
 
@@ -449,8 +521,11 @@ func (h *Handler) GetList(c *gin.Context) {
 // API 路径字面量（公共 /post/<slug> 与后台路由混淆会造成路由黑洞）、且在全站
 // 唯一（含软删除文章——已删除文章的旧别名不释放，避免复用后搜索引擎把
 // 新文章当作旧页面的替补收录）。失败时写 400 中文提示，返回 false 终止处理。
-func (h *Handler) checkPostSlug(c *gin.Context, slug string, selfPostId uint64) bool {
-	if slug == "" {
+//
+// currentSlug 是文章当前的别名：请求原样回传它表示没有改动，不做任何校验
+// （自动生成的 hashids 别名本就不符合自定义别名的格式规则）。
+func (h *Handler) checkPostSlug(c *gin.Context, slug string, selfPostId uint64, currentSlug string) bool {
+	if slug == "" || slug == currentSlug {
 		return true
 	}
 	if len(slug) > 80 || !postSlugRegexp.MatchString(slug) {
@@ -489,6 +564,8 @@ var reservedPostSlugs = map[string]struct{}{
 	"list": {}, "save": {}, "update": {}, "delete": {}, "detail": {},
 	"new": {}, "edit": {}, "preview": {}, "preview-token": {},
 	"random-cover": {}, "update-publish": {}, "update-top": {}, "update-cover": {},
+	// 第四阶段新增的路由段：自动保存草稿与版本历史（与 postRouter 保持同步）
+	"draft": {}, "revisions": {},
 }
 
 func (h *Handler) DetailPost(c *gin.Context) {

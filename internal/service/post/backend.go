@@ -215,8 +215,11 @@ func (service Service) GetList(req request.PostRequest) (*page.Info, error) {
 		WithState(req.State).
 		WithCategoryId(req.CategoryId)
 
-	// 关联分类表（使用 join 而不是 left join，因为后台需要显示分类）
-	qb.DB = qb.DB.Joins("JOIN category pc ON post.category_id = pc.category_id")
+	// 关联分类表。必须 LEFT JOIN：自动保存新建的草稿允许 category_id = 0
+	// （作者还在打字、尚未选分类），INNER JOIN 会把这些文章从后台列表里
+	// 静默藏掉——列表里找不到，作者就永远无法继续编辑它们。分类缺失时
+	// category_name 为空，列表照常展示。
+	qb.DB = qb.DB.Joins("LEFT JOIN category pc ON post.category_id = pc.category_id")
 
 	if err := qb.Count(&total); err != nil {
 		return nil, errors.New("统计文章失败: " + err.Error())

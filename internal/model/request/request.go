@@ -29,6 +29,10 @@ type PostSaveRequest struct {
 	PubTime    *uint64 `json:"pubTime"`
 	// Tags 为 nil 表示未携带（更新时保留原有标签关联），空切片表示清空标签
 	Tags []string `json:"tags" binding:"max=20,dive,max=30"`
+	// Version 乐观锁基准版本：携带且与库中 post.version 不一致时更新返回 409
+	// 冲突（附库中当前版本），未携带则跳过校验（旧客户端不受影响）；
+	// 新建文章时该字段被忽略。
+	Version *uint64 `json:"version"`
 }
 
 // ToPost 把请求体映射为 model.Post，只填充编辑器可编辑字段；指针字段非 nil 才展开。
@@ -110,6 +114,20 @@ type PostPublishRequest struct {
 // 不做 hashids/slug 引用解析（后台内部接口，前端列表里本就有 postId）。
 type PostPreviewTokenRequest struct {
 	PostId int64 `json:"postId" binding:"required"`
+}
+
+// PostDraftCreateRequest 自动保存新建草稿的请求体。自动保存发生在作者还在
+// 打字的过程中，不套发布期校验：标题可为空、分类可为 0、别名非法时静默
+// 回退 hashids，绝不让自动保存弹错误框。
+type PostDraftCreateRequest struct {
+	Payload model.PostPayload `json:"payload"`
+}
+
+// PostDraftSaveRequest 工作草稿落库（PUT /draft/:postId）的请求体。
+// baseVersion 为 nil 时由服务层取文章当前版本。
+type PostDraftSaveRequest struct {
+	Payload     model.PostPayload `json:"payload"`
+	BaseVersion *uint64           `json:"baseVersion"`
 }
 
 type TopRequest struct {

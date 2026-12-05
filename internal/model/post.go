@@ -26,7 +26,11 @@ type Post struct {
 	// PubTime 发布时间。不可标 autoUpdateTime：GORM 在 Save 时会把非零值覆盖为
 	// 当前时间，定时发布的未来时间会被冲掉，普通编辑也会悄悄重置发布时间。
 	// 由 SavePost/UpdatePost 显式维护：新建缺省为当前时间，更新缺省保留原值。
-	PubTime          uint64 `json:"pubTime"`
+	PubTime uint64 `json:"pubTime"`
+	// Version 内容版本号，乐观锁基准。仅内容落库的显式保存（/save、/update、
+	// 版本恢复）在事务内 version = version + 1；发布开关、置顶、随机封面等
+	// 不触碰内容的接口刻意不 bump，避免编辑器打开期间被无关操作顶出 409。
+	Version          uint64 `json:"version" gorm:"default:0"`
 	LastModifiedTime uint64 `json:"lastModifiedTime" gorm:"autoUpdateTime"`
 	CategoryId       uint32 `json:"categoryId" gorm:"default:0"`
 	// Series 所属系列名（如"Spring Boot 系列"）。空表示不属于任何系列；
@@ -43,6 +47,81 @@ type Post struct {
 
 func (Post) TableName() string {
 	return TPostsTable
+}
+
+const TPostDraftTable = "post_draft"
+
+// PostDraft 文章的工作草稿（每篇最多一条，post_id 即主键）。编辑器自动保存的
+// 目标：只存编辑器当前表单的 JSON 快照，绝不改动文章行本身——已发布文章在
+// 作者编辑期间对外仍呈现已保存的内容。显式保存/恢复成功后草稿即被删除。
+type PostDraft struct {
+	// PostId 即文章 ID（主键，非自增）：一篇草稿对应一篇文章。
+	PostId uint64 `json:"postId" gorm:"primaryKey"`
+	// Payload 编辑器表单 JSON（PostPayload 的序列化结果）。
+	Payload string `json:"payload" gorm:"default:''"`
+	// BaseVersion 草稿开始编辑时基于的文章版本，配合 post.version 判断
+	// "文章是否在别处被保存过"。
+	BaseVersion uint64 `json:"baseVersion" gorm:"default:0"`
+	UpdateTime  uint64 `json:"updateTime" gorm:"autoUpdateTime"`
+	UpdateBy    string `json:"updateBy" gorm:"default:''"`
+}
+
+func (PostDraft) TableName() string {
+	return TPostDraftTable
+}
+
+const TPostRevisionTable = "post_revision"
+
+// RevisionKindSave 显式保存（新建/编辑落库）产生的版本。
+const RevisionKindSave = "save"
+
+// RevisionKindRestore 从历史版本恢复产生的版本。
+const RevisionKindRestore = "restore"
+
+// PostRevision 文章版本历史。每次显式保存/恢复后记录一份当时的生效内容快照，
+// 供作者回溯与误操作恢复；每篇文章最多保留 50 条（见 service 层的修剪逻辑）。
+type PostRevision struct {
+	RevisionId uint64 `json:"revisionId" gorm:"primaryKey;autoIncrement"`
+	PostId     uint64 `json:"postId" gorm:"index:idx_post_revision_post"`
+	// Payload 版本快照 JSON（PostPayload），含恢复所需的全部可编辑字段。
+	Payload   string `json:"payload" gorm:"default:''"`
+	Title     string `json:"title" gorm:"default:''"`
+	WordCount uint32 `json:"wordCount" gorm:"default:0"`
+	Kind      string `json:"kind" gorm:"default:''"`
+	// Version 本次保存完成后的 post.version 值。
+	Version    uint64 `json:"version" gorm:"default:0"`
+	CreateTime uint64 `json:"createTime" gorm:"autoCreateTime"`
+	CreateBy   string `json:"createBy" gorm:"default:''"`
+}
+
+func (PostRevision) TableName() string {
+	return TPostRevisionTable
+}
+
+// PostPayload 编辑器表单（自动保存与版本快照共用）的可编辑字段集合。
+// json 键与前端表单字段一一对应，序列化顺序由结构体字段顺序决定，
+// 版本去重的字节级比较依赖这一点。
+type PostPayload struct {
+	Title       string   `json:"title"`
+	PostContent string   `json:"postContent"`
+	Summary     string   `json:"summary"`
+	Tags        []string `json:"tags"`
+	CategoryId  uint32   `json:"categoryId"`
+	CoverImage  string   `json:"coverImage"`
+	Series      string   `json:"series"`
+	Type        uint8    `json:"type"`
+	PostSlug    string   `json:"postSlug"`
+}
+
+// PostRevisionSummary 版本列表条目：列表页只需要元信息，不含 payload 大字段。
+type PostRevisionSummary struct {
+	RevisionId uint64 `json:"revisionId"`
+	Title      string `json:"title"`
+	WordCount  uint32 `json:"wordCount"`
+	Kind       string `json:"kind"`
+	Version    uint64 `json:"version"`
+	CreateTime uint64 `json:"createTime"`
+	CreateBy   string `json:"createBy"`
 }
 
 const TCategoryTable = "category"

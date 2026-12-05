@@ -292,6 +292,59 @@ func postRouter(ctx *core.Context, group *gin.RouterGroup) {
 			Handler:    handler.PreviewToken,
 			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
 		},
+		{
+			// 编辑器自动保存新建草稿：直接以未发布形态建文章行，作者在
+			// 尚未选分类/标题的阶段也能安心打字
+			Method:     http.MethodPost,
+			Path:       "/draft",
+			Handler:    handler.CreateDraft,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			// 工作草稿 upsert：自动保存只写 post_draft，绝不改动文章行
+			Method:     http.MethodPut,
+			Path:       "/draft/:postId",
+			Handler:    handler.UpsertDraft,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			Method:     http.MethodGet,
+			Path:       "/draft/:postId",
+			Handler:    handler.GetPostDraft,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			Method:     http.MethodDelete,
+			Path:       "/draft/:postId",
+			Handler:    handler.DeletePostDraft,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			// 版本历史：显式保存/恢复的快照列表（不含正文），最新在前
+			Method:     http.MethodGet,
+			Path:       "/revisions/:postId",
+			Handler:    handler.ListRevisions,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			Method:     http.MethodGet,
+			Path:       "/revisions/:postId/:revisionId",
+			Handler:    handler.GetPostRevision,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			// 把历史版本内容写回文章行（发布履历不动），同事务留痕并清工作草稿
+			Method:     http.MethodPost,
+			Path:       "/revisions/:postId/:revisionId/restore",
+			Handler:    handler.RestorePostRevision,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
+		{
+			Method:     http.MethodDelete,
+			Path:       "/revisions/:postId/:revisionId",
+			Handler:    handler.DeletePostRevision,
+			Middleware: nil, // 鉴权由 adminGroup 分组级统一生效
+		},
 	}
 	RegisterRouter(group, routes)
 }

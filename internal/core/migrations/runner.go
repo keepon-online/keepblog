@@ -58,7 +58,28 @@ func Run(db *gorm.DB) error {
 	if err := ensureUserCreateAtColumn(db); err != nil {
 		return fmt.Errorf("ensure user create_at column: %w", err)
 	}
+	if err := ensurePostVersionColumn(db); err != nil {
+		return fmt.Errorf("ensure post version column: %w", err)
+	}
 	return nil
+}
+
+// ensurePostVersionColumn 给 post 补乐观锁版本列（2026-12 加入）。与
+// ensurePostSeriesColumn 同理：SQLite 的 ADD COLUMN 没有 IF NOT EXISTS，
+// 版本 0 引导路径的 AutoMigrate 已按模型建出该列，SQL 迁移在全新库上会撞
+// 重复列；已有版本记录的旧库则缺列需补。存量文章版本从 0 起算，与
+// "首次保存即产生版本 1" 的语义衔接。幂等，已有列时仅一次 pragma 查询。
+func ensurePostVersionColumn(db *gorm.DB) error {
+	var exists int64
+	if err := db.Raw(
+		"SELECT COUNT(1) FROM pragma_table_info('post') WHERE name = 'version'",
+	).Scan(&exists).Error; err != nil {
+		return err
+	}
+	if exists > 0 {
+		return nil
+	}
+	return db.Exec("ALTER TABLE post ADD COLUMN version INTEGER NOT NULL DEFAULT 0").Error
 }
 
 // ensurePostSeriesColumn 给 post 补文章系列列（2026-09 加入）。与
@@ -110,6 +131,8 @@ func bootstrapLegacySchema(db *gorm.DB) error {
 		&model.About{},
 		&model.User{},
 		&model.Music{},
+		&model.PostDraft{},
+		&model.PostRevision{},
 		&system.AccessLog{},
 		&system.WebSite{},
 		&system.LoginLog{},

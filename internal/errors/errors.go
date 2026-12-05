@@ -178,6 +178,13 @@ func BadRequest(message string) *AppError {
 	return New(ErrInvalidParam, message).WithHTTPStatus(http.StatusBadRequest)
 }
 
+// Conflict 乐观锁冲突（HTTP 409）。业务码沿用 ErrResourceLocked，状态码显式
+// 指定为 409：默认的 4000-4999 区间映射是 404，语义敏感的冲突必须让前端
+// 能按状态码区分"参数错了"与"该重新加载了"。
+func Conflict(message string) *AppError {
+	return New(ErrResourceLocked, message).WithHTTPStatus(http.StatusConflict)
+}
+
 // 错误码到消息的映射
 var errorMessages = map[ErrorCode]string{
 	ErrInternal:            "内部服务器错误",
