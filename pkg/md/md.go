@@ -13,6 +13,7 @@ import (
 	gast "github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/renderer"
 	"github.com/yuin/goldmark/renderer/html"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
@@ -100,11 +101,30 @@ func initEngines() {
 				parser.WithAutoHeadingID(),
 				parser.WithAttribute(),
 				parser.WithHeadingAttribute(),
+				// 上下标的行内解析器要排在 GFM 删除线（优先级 500）之前，
+				// 否则单个 ~ 会先被删除线规则吃掉
+				parser.WithInlineParsers(
+					util.Prioritized(&scriptParser{
+						marker:      '~',
+						processor:   subScriptProcessor,
+						strictOpen:  subOpenAllowed,
+						strictClose: subCloseAllowed,
+					}, 400),
+					util.Prioritized(&scriptParser{
+						marker:    '^',
+						processor: &scriptDelimiterProcessor{marker: '^', tag: "sup"},
+					}, 400),
+				),
 				parser.WithASTTransformers(
 					util.Prioritized(linkAndImageEnhancer{}, 100),
 				),
 			),
-			goldmark.WithRendererOptions(html.WithHardWraps()),
+			goldmark.WithRendererOptions(
+				html.WithHardWraps(),
+				renderer.WithNodeRenderers(
+					util.Prioritized(&scriptRenderer{}, 500),
+				),
+			),
 			goldmark.WithExtensions(
 				extension.GFM,
 				extension.Table,
