@@ -167,12 +167,30 @@
               </div>
             </div>
 
+            <!-- 标题 SERP 展示长度体检 -->
+            <div class="check-item">
+              <el-icon :class="serpCheck.iconClass"><component :is="serpCheck.icon" /></el-icon>
+              <div class="check-content">
+                <div class="check-title">标题搜索结果展示 (约 {{ serpWeight }} CJK 等效字符)</div>
+                <div class="check-hint">{{ serpCheck.hint }}</div>
+              </div>
+            </div>
+
             <!-- 摘要体检 -->
             <div class="check-item">
               <el-icon :class="summaryCheck.iconClass"><component :is="summaryCheck.icon" /></el-icon>
               <div class="check-content">
                 <div class="check-title">文章摘要 ({{ (summaryText || currentSummary).length }} 字符)</div>
                 <div class="check-hint">{{ summaryCheck.hint }}</div>
+              </div>
+            </div>
+
+            <!-- 文章别名体检 -->
+            <div class="check-item">
+              <el-icon :class="slugCheck.iconClass"><component :is="slugCheck.icon" /></el-icon>
+              <div class="check-content">
+                <div class="check-title">文章别名 (URL)</div>
+                <div class="check-hint">{{ slugCheck.hint }}</div>
               </div>
             </div>
 
@@ -191,6 +209,42 @@
               <div class="check-content">
                 <div class="check-title">文章封面配置</div>
                 <div class="check-hint">{{ coverCheck.hint }}</div>
+              </div>
+            </div>
+
+            <!-- 图片 alt 体检 -->
+            <div class="check-item">
+              <el-icon :class="imagesAltCheck.iconClass"><component :is="imagesAltCheck.icon" /></el-icon>
+              <div class="check-content">
+                <div class="check-title">图片 alt 描述</div>
+                <div class="check-hint">{{ imagesAltCheck.hint }}</div>
+              </div>
+            </div>
+
+            <!-- 标题层级体检 -->
+            <div class="check-item">
+              <el-icon :class="headingJumpCheck.iconClass"><component :is="headingJumpCheck.icon" /></el-icon>
+              <div class="check-content">
+                <div class="check-title">标题层级结构</div>
+                <div class="check-hint">{{ headingJumpCheck.hint }}</div>
+              </div>
+            </div>
+
+            <!-- 站内链接体检 -->
+            <div class="check-item">
+              <el-icon :class="internalLinkCheck.iconClass"><component :is="internalLinkCheck.icon" /></el-icon>
+              <div class="check-content">
+                <div class="check-title">站内链接 ({{ internalLinkCount }} 个)</div>
+                <div class="check-hint">{{ internalLinkCheck.hint }}</div>
+              </div>
+            </div>
+
+            <!-- 外部链接提示 -->
+            <div class="check-item">
+              <el-icon :class="externalLinkCheck.iconClass"><component :is="externalLinkCheck.icon" /></el-icon>
+              <div class="check-content">
+                <div class="check-title">外部链接 ({{ externalLinkCount }} 个)</div>
+                <div class="check-hint">{{ externalLinkCheck.hint }}</div>
               </div>
             </div>
 
@@ -244,10 +298,20 @@ import {
   Check,
   CircleCheckFilled,
   WarningFilled,
-  CircleCloseFilled
+  CircleCloseFilled,
+  InfoFilled
 } from "@element-plus/icons-vue";
 import { streamAIEdit } from "@/api/ai";
 import { message } from "@/utils/message";
+import {
+  cjkWeightedLength,
+  computePublishHealthScore,
+  countExternalLinks,
+  countInternalLinks,
+  runPublishChecks,
+  type CheckItemResult,
+  type CheckLevel
+} from "@/utils/publishCheck";
 
 const props = defineProps<{
   visible: boolean;
@@ -256,9 +320,13 @@ const props = defineProps<{
   currentTags: string[];
   currentCategoryId?: number | string;
   currentCover?: string;
+  /** 文章别名，空串表示交给服务端自动生成 */
+  currentSlug?: string;
   postContent: string;
   systemTags: any[];
   submitLoading?: boolean;
+  /** AI 是否开启；关闭时跳过 Copilot 的 AI 请求，体检页签不受影响 */
+  aiEnabled?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -301,9 +369,12 @@ watch(
       newTags.value = [];
       titleCandidates.value = [];
 
-      regenTitle();
-      regenSummary();
-      regenTags();
+      // AI 未开启时（例如只想用体检页签）不发 AI 请求，避免无意义的失败提示
+      if (props.aiEnabled !== false) {
+        regenTitle();
+        regenSummary();
+        regenTags();
+      }
     } else {
       stopAll();
     }
@@ -439,6 +510,7 @@ const toggleTag = (t: string) => {
 };
 
 // ==================== SEO & 质量体检计算 ====================
+// 规则项全部收敛到 utils/publishCheck.ts 纯函数里，组件只负责把 level 映射成图标
 const wordCount = computed(() => (props.postContent || "").replace(/\s+/g, "").length);
 const readMinutes = computed(() => Math.max(1, Math.ceil(wordCount.value / 350)));
 
@@ -447,82 +519,106 @@ const unlabeledCodeBlockCount = computed(() => {
   return matches ? matches.length : 0;
 });
 
-const titleCheck = computed(() => {
-  const len = props.currentTitle?.length || 0;
-  if (len === 0) {
-    return { icon: CircleCloseFilled, iconClass: "text-red-500", hint: "缺少文章标题，必须填写" };
-  }
-  if (len < 6) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "标题偏短（少于6字），不利于搜索引擎收录" };
-  }
-  if (len > 50) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "标题略长（超过50字），展示时可能会被省略截断" };
-  }
-  return { icon: CircleCheckFilled, iconClass: "text-green-500", hint: "标题长度适中，符合 SEO 最佳实践" };
-});
+// level → 图标与 Tailwind 配色，与原有绿色/橙色/红色体系保持一致
+const LEVEL_ICONS: Record<CheckLevel, any> = {
+  ok: CircleCheckFilled,
+  info: InfoFilled,
+  warn: WarningFilled,
+  error: CircleCloseFilled
+};
+const LEVEL_CLASSES: Record<CheckLevel, string> = {
+  ok: "text-green-500",
+  info: "text-blue-500",
+  warn: "text-orange-500",
+  error: "text-red-500"
+};
 
-const summaryCheck = computed(() => {
-  const text = summaryText.value || props.currentSummary || "";
-  if (!text) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "未配置文章摘要，前台将自动截取正文首段" };
-  }
-  if (text.length < 20) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "摘要过短，建议提炼更完整的核心观点" };
-  }
-  return { icon: CircleCheckFilled, iconClass: "text-green-500", hint: "摘要提炼完备，有利于社交分享预览与卡片展示" };
+function toIcon(result: CheckItemResult) {
+  return {
+    icon: LEVEL_ICONS[result.level],
+    iconClass: LEVEL_CLASSES[result.level],
+    hint: result.hint
+  };
+}
+
+// 纯规则检查（标题/摘要/别名/图片 alt/标题层级/内外链），随表单与正文实时重算
+const publishChecks = computed(() =>
+  runPublishChecks({
+    title: props.currentTitle || "",
+    summary: summaryText.value || props.currentSummary || "",
+    slug: props.currentSlug || "",
+    content: props.postContent || ""
+  })
+);
+
+const serpWeight = computed(() =>
+  Math.round(cjkWeightedLength(props.currentTitle || ""))
+);
+
+const titleCheck = computed(() => toIcon(publishChecks.value.title));
+const serpCheck = computed(() => toIcon(publishChecks.value.titleSerp));
+const summaryCheck = computed(() => toIcon(publishChecks.value.summary));
+const slugCheck = computed(() => toIcon(publishChecks.value.slug));
+const imagesAltCheck = computed(() => toIcon(publishChecks.value.imagesAlt));
+const headingJumpCheck = computed(() => toIcon(publishChecks.value.headingJump));
+const internalLinkCheck = computed(() => toIcon(publishChecks.value.internalLinks));
+const externalLinkCheck = computed(() => toIcon(publishChecks.value.externalLinks));
+const internalLinkCount = computed(() => countInternalLinks(props.postContent || ""));
+const externalLinkCount = computed(() => countExternalLinks(props.postContent || ""));
+
+// 分类与标签的完备度单独留出 level，供综合健康度加权
+const taxonomyLevel = computed<CheckLevel>(() => {
+  const hasCat = !!props.currentCategoryId;
+  const tagLen = selectedTags.value.length || props.currentTags?.length || 0;
+  return hasCat && tagLen > 0 ? "ok" : "warn";
 });
 
 const taxonomyCheck = computed(() => {
   const hasCat = !!props.currentCategoryId;
   const tagLen = (selectedTags.value.length || props.currentTags?.length || 0);
   if (!hasCat && tagLen === 0) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "未设置分类与标签，文章将难以被分类聚合归档" };
+    return toIcon({ level: "warn", hint: "未设置分类与标签，文章将难以被分类聚合归档" });
   }
   if (!hasCat) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "未设置文章分类，建议为其指定一个主分类" };
+    return toIcon({ level: "warn", hint: "未设置文章分类，建议为其指定一个主分类" });
   }
   if (tagLen === 0) {
-    return { icon: WarningFilled, iconClass: "text-orange-500", hint: "未设置标签，建议选择 1~4 个技术关键词" };
+    return toIcon({ level: "warn", hint: "未设置标签，建议选择 1~4 个技术关键词" });
   }
-  return { icon: CircleCheckFilled, iconClass: "text-green-500", hint: "分类与标签完备，文章归档结构清晰" };
+  return toIcon({ level: "ok", hint: "分类与标签完备，文章归档结构清晰" });
 });
 
 const coverCheck = computed(() => {
   if (props.currentCover) {
-    return { icon: CircleCheckFilled, iconClass: "text-green-500", hint: "已配置高清特色封面图片" };
+    return toIcon({ level: "ok", hint: "已配置高清特色封面图片" });
   }
-  return { icon: CircleCheckFilled, iconClass: "text-blue-500", hint: "未配置图片封面，前台将以动态星空流星效果展示（符合预期）" };
+  return toIcon({
+    level: "info",
+    hint: "未配置图片封面，前台将以动态星空流星效果展示（符合预期）"
+  });
 });
 
 const codeBlockCheck = computed(() => {
   const count = unlabeledCodeBlockCount.value;
   if (count > 0) {
-    return {
-      icon: WarningFilled,
-      iconClass: "text-orange-500",
+    return toIcon({
+      level: "warn",
       hint: "检测到 " + count + " 处未声明语言的代码块 (```)，建议指定语言 (如 ```go) 以获得精准语法高亮"
-    };
+    });
   }
-  return { icon: CircleCheckFilled, iconClass: "text-green-500", hint: "所有代码块均已明确声明语法高亮语言" };
+  return toIcon({ level: "ok", hint: "所有代码块均已明确声明语法高亮语言" });
 });
 
-const healthScore = computed(() => {
-  let score = 0;
-  if (titleCheck.value.iconClass.includes("text-green-500")) score += 25;
-  else if (titleCheck.value.iconClass.includes("text-orange-500")) score += 15;
-
-  if (summaryCheck.value.iconClass.includes("text-green-500")) score += 20;
-  else if (summaryCheck.value.iconClass.includes("text-orange-500")) score += 10;
-
-  if (taxonomyCheck.value.iconClass.includes("text-green-500")) score += 20;
-  else if (taxonomyCheck.value.iconClass.includes("text-orange-500")) score += 10;
-
-  score += 15; // cover is either custom or starry
-  if (codeBlockCheck.value.iconClass.includes("text-green-500")) score += 10;
-  if (wordCount.value >= 100) score += 10;
-
-  return Math.min(100, score);
-});
+// 综合健康度：权重分摊在 utils/publishCheck.ts，纯规则项纳入后仍是满分 100
+const healthScore = computed(() =>
+  computePublishHealthScore({
+    checks: publishChecks.value,
+    taxonomyLevel: taxonomyLevel.value,
+    coverConfigured: !!props.currentCover,
+    wordCount: wordCount.value,
+    unlabeledCodeBlocks: unlabeledCodeBlockCount.value
+  })
+);
 
 const scoreClass = computed(() => {
   if (healthScore.value >= 90) return "score-perfect";
@@ -533,7 +629,7 @@ const scoreClass = computed(() => {
 const scoreLabel = computed(() => {
   if (healthScore.value >= 90) return "极佳 · 符合高标准技术出版规范";
   if (healthScore.value >= 75) return "良好 · 建议参考体检建议优化";
-  return "待完善 · 建议补充标题或摘要";
+  return "待完善 · 建议参考体检建议逐项优化";
 });
 
 const applyToFormOnly = () => {

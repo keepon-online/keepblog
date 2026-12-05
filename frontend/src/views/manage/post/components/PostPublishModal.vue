@@ -9,23 +9,26 @@
     class="post-celebrate-dialog"
   >
     <div class="celebrate-body">
-      <div class="celebrate-badge">
-        <el-icon class="badge-icon"><CircleCheckFilled /></el-icon>
+      <div class="celebrate-badge" :class="`badge-${outcome}`">
+        <el-icon class="badge-icon">
+          <CircleCheckFilled v-if="outcome !== 'scheduled'" />
+          <Clock v-else />
+        </el-icon>
       </div>
 
-      <h3 class="celebrate-title">
-        {{ isEdit ? "文章更新成功！" : "🎉 恭喜，文章发布成功！" }}
-      </h3>
-      <p class="celebrate-subtitle">
-        您的博文现已就绪并同步至生产环境。
-      </p>
+      <h3 class="celebrate-title">{{ outcomeTitle }}</h3>
+      <p class="celebrate-subtitle">{{ outcomeSubtitle }}</p>
 
       <div class="post-info-card">
         <div class="info-row title-row">
           <span class="info-label">文章标题：</span>
           <span class="info-value font-semibold">{{ postTitle || "无标题" }}</span>
         </div>
-        <div class="info-row link-row">
+        <div v-if="outcome === 'scheduled'" class="info-row">
+          <span class="info-label">上线时间：</span>
+          <span class="info-value">{{ scheduledTime || "待定" }}</span>
+        </div>
+        <div v-if="outcome === 'published'" class="info-row link-row">
           <span class="info-label">访问链接：</span>
           <el-link
             type="primary"
@@ -36,15 +39,19 @@
             {{ publicUrl }}
           </el-link>
         </div>
+        <div v-if="outcome === 'draft'" class="info-row draft-hint-row">
+          <el-icon class="mr-2px"><InfoFilled /></el-icon>
+          <span class="draft-hint">草稿仅后台管理员可见，发布后才有公开链接</span>
+        </div>
       </div>
 
-      <div class="share-actions-row">
+      <div v-if="outcome === 'published'" class="share-actions-row">
         <el-button
           type="primary"
           @click="openPublicPage"
         >
           <el-icon class="mr-4px"><View /></el-icon>
-          在新窗口打开文章
+          查看文章
         </el-button>
         <el-button
           @click="copyShareLink"
@@ -73,12 +80,25 @@
 
 <script setup lang="ts">
 import { computed } from "vue";
-import { CircleCheckFilled, View, DocumentCopy } from "@element-plus/icons-vue";
+import {
+  CircleCheckFilled,
+  Clock,
+  InfoFilled,
+  View,
+  DocumentCopy
+} from "@element-plus/icons-vue";
+import { apiOrigin } from "@/utils/apiOrigin";
 import { message } from "@/utils/message";
+
+/** 保存结果：published 正常上线 / draft 草稿 / scheduled 定时（script setup 里只做本地类型，避免导出限制） */
+type PublishOutcome = "published" | "draft" | "scheduled";
 
 const props = defineProps<{
   visible: boolean;
   isEdit: boolean;
+  outcome: PublishOutcome;
+  /** 定时发布时的上线时间，已格式化好的字符串 */
+  scheduledTime?: string;
   postId?: string | number;
   postTitle: string;
 }>();
@@ -89,13 +109,22 @@ defineEmits<{
   (e: "back-to-list"): void;
 }>();
 
-const publicUrl = computed(() => {
-  const origin = window.location.origin;
-  return `${origin}/post/${props.postId || ""}`;
+const outcomeTitle = computed(() => {
+  if (props.outcome === "draft") return "已保存为草稿";
+  if (props.outcome === "scheduled") return "已定时发布";
+  return props.isEdit ? "更新成功" : "发布成功";
 });
 
+const outcomeSubtitle = computed(() => {
+  if (props.outcome === "draft") return "文章已存入后台草稿箱，随时可以继续完善后发布。";
+  if (props.outcome === "scheduled") return "文章将按计划自动上线，到点即可供访客阅读。";
+  return "您的博文现已就绪并同步至生产环境。";
+});
+
+const publicUrl = computed(() => `${apiOrigin()}/post/${props.postId || ""}`);
+
 const openPublicPage = () => {
-  window.open(publicUrl.value, "_blank");
+  window.open(publicUrl.value, "_blank", "noopener");
 };
 
 const copyShareLink = () => {
@@ -131,6 +160,22 @@ const copyShareLink = () => {
     .badge-icon {
       font-size: 38px;
       color: var(--el-color-success);
+    }
+
+    &.badge-scheduled {
+      background: var(--el-color-warning-light-9);
+
+      .badge-icon {
+        color: var(--el-color-warning);
+      }
+    }
+
+    &.badge-draft {
+      background: var(--el-color-info-light-9);
+
+      .badge-icon {
+        color: var(--el-color-info);
+      }
     }
   }
 
@@ -180,6 +225,10 @@ const copyShareLink = () => {
       .info-link {
         font-size: 12px;
         word-break: break-all;
+      }
+
+      .draft-hint {
+        color: var(--el-text-color-secondary);
       }
     }
   }

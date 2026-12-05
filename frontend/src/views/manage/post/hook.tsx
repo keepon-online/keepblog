@@ -6,7 +6,8 @@ import {
   updatePostTop,
   updatePostPublish,
   updateCover,
-  updateAllCover
+  updateAllCover,
+  type PostState
 } from "@/api/post";
 import { getCategoryList } from "@/api/category";
 import { ElMessageBox } from "element-plus";
@@ -14,12 +15,19 @@ import type { PaginationProps } from "@pureadmin/table";
 import { reactive, ref, computed, onMounted, h } from "vue";
 import { useRouter } from "vue-router";
 
+// 列表状态标签的文案与样式，与后端派生的 state 一一对应
+const STATE_META: Record<PostState, { text: string; type: "info" | "warning" | "success" }> = {
+  draft: { text: "草稿", type: "info" },
+  scheduled: { text: "定时", type: "warning" },
+  published: { text: "已发布", type: "success" }
+};
+
 export function usePost() {
   const router = useRouter();
   const form = reactive({
     title: undefined,
     categoryId: undefined,
-    published: undefined
+    state: undefined as PostState | "" | undefined
   });
   const dataList = ref([]);
   const categories = ref([]);
@@ -113,20 +121,52 @@ export function usePost() {
     },
     {
       label: "发布状态",
-      width: 110,
-      cellRenderer: scope => (
-        <el-switch
-          size="default"
-          loading={switchLoadMap.value[scope.index]?.loading}
-          v-model={scope.row.published}
-          active-value={1}
-          inactive-value={0}
-          active-text="公开"
-          inactive-text="草稿"
-          inline-prompt
-          onChange={() => onPublishChange(scope as any)}
-        />
-      )
+      width: 130,
+      cellRenderer: scope => {
+        const meta =
+          STATE_META[scope.row.state as PostState] ?? STATE_META.draft;
+        return (
+          <div class="flex flex-col items-center gap-1">
+            <el-tooltip
+              content={
+                scope.row.state === "scheduled" && scope.row.pubTime
+                  ? `将在 ${dayjs.unix(scope.row.pubTime).format("YYYY-MM-DD HH:mm")} 发布`
+                  : "当前发布状态"
+              }
+              placement="top"
+            >
+              <el-tag size="small" type={meta.type} effect="light">
+                {meta.text}
+              </el-tag>
+            </el-tooltip>
+            {scope.row.state === "scheduled" ? (
+              // 定时文章不能直接拨开关下线（还没上线），提供"立即发布"马上让它可见
+              <el-button
+                class="reset-margin"
+                link
+                type="primary"
+                size="small"
+                loading={switchLoadMap.value[scope.index]?.loading}
+                onClick={() => onPublishNow(scope as any)}
+              >
+                立即发布
+              </el-button>
+            ) : (
+              <el-switch
+                size="default"
+                loading={switchLoadMap.value[scope.index]?.loading}
+                v-model={scope.row.published}
+                active-value={1}
+                inactive-value={0}
+                active-text="公开"
+                inactive-text="草稿"
+                inline-prompt
+                onChange={() => onPublishChange(scope as any)}
+              />
+            )}
+          </div>
+        );
+      }
     },
     {
       label: "置顶状态",
@@ -208,6 +248,48 @@ export function usePost() {
       })
       .catch(() => {
         revert();
+      });
+  }
+
+  // 定时文章"立即发布"：publishNow 会让服务端把发布时间重置为现在，立即上线
+  function onPublishNow({ row, index }) {
+    const loading = switchLoadMap.value[index] ?? { loading: false };
+    switchLoadMap.value[index] = { ...loading, loading: true };
+    ElMessageBox.confirm(
+      `确认要立即发布文章【<strong style='color:var(--el-color-primary)'>${row.title}</strong>】吗? 发布时间将重置为现在。`,
+      "立即发布提示",
+      {
+        confirmButtonText: "确定",
+        cancelButtonText: "取消",
+        type: "warning",
+        dangerouslyUseHTMLString: true,
+        draggable: true
+      }
+    )
+      .then(async () => {
+        try {
+          const r = await updatePostPublish({
+            postId: row.postId,
+            published: 1,
+            publishNow: true
+          });
+          if (r.code === 200) {
+            message("已成功立即发布", { type: "success" });
+            // 本地同步状态，避免整表刷新
+            row.state = "published";
+            row.published = 1;
+          } else {
+            message(r.message, { type: "error" });
+          }
+        } catch (e: any) {
+          message(e?.message || "立即发布失败", { type: "error" });
+        } finally {
+          switchLoadMap.value[index] = { ...loading, loading: false };
+        }
+      })
+      .catch(() => {
+        // 用户取消：无需回滚任何状态，仅复位按钮 loading
+        switchLoadMap.value[index] = { ...loading, loading: false };
       });
   }
 
@@ -343,7 +425,7 @@ export function usePost() {
   }
 
   // 批量设为发布 / 草稿
-  const handleBatchPublish = async (status: number) => {
+  const handleBatchPublish = async (status: 0 | 1) => {
     if (selectedRows.value.length === 0) return;
     const text = status === 1 ? "发布" : "下架为草稿";
     try {
@@ -410,7 +492,7 @@ export function usePost() {
       pageSize: pagination.pageSize,
       title: form.title,
       categoryId: form.categoryId,
-      published: form.published
+      state: form.state
     };
     try {
       const { payload } = await getPostList(params);
@@ -433,7 +515,7 @@ export function usePost() {
       pageSize: pagination.pageSize,
       title: form.title,
       categoryId: form.categoryId,
-      published: form.published
+      state: form.state
     };
     try {
       const { payload } = await getPostList(params);

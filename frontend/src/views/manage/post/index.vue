@@ -73,15 +73,17 @@ const {
             />
           </el-select>
         </el-form-item>
-        <el-form-item label="发布状态:" prop="published">
+        <el-form-item label="发布状态:" prop="state">
           <el-select
-            v-model="form.published"
+            v-model="form.state"
             placeholder="全部状态"
             clearable
             class="search-select"
           >
-            <el-option label="已发布" :value="1" />
-            <el-option label="未发布 (草稿)" :value="0" />
+            <el-option label="全部" value="" />
+            <el-option label="已发布" value="published" />
+            <el-option label="定时发布" value="scheduled" />
+            <el-option label="草稿" value="draft" />
           </el-select>
         </el-form-item>
         <el-form-item>

@@ -9,56 +9,24 @@
         <div class="card-header">
           <span class="card-title">{{ isEdit ? "编辑文章" : "新增文章" }}</span>
           <div class="header-actions">
-            <el-button
-              v-if="aiEnabled"
-              type="success"
-              plain
-              title="智能发文助手与 SEO 质量体检"
-              @click="openPublishModal"
-            >
-              <el-icon class="mr-2px"><MagicStick /></el-icon>
-              发文体检与 AI 助手
-            </el-button>
-            <el-button
-              v-if="aiEnabled"
-              type="primary"
-              plain
-              title="根据主题与读者深度智能生成多级文章大纲与写作要点"
-              @click="openOutlineDialog"
-            >
-              <el-icon class="mr-2px"><DocumentCopy /></el-icon>
-              ✨ 生成大纲
-            </el-button>
-            <el-button
-              title="查看本地修订快照与历史差异对比"
-              @click="openHistoryModal"
-            >
-              <el-icon class="mr-2px"><Tickets /></el-icon>
-              ⏳ 草稿时光机
-            </el-button>
-            <el-button
-              :type="focusMode ? 'primary' : 'default'"
-              :title="focusMode ? '退出专注模式 (Esc)' : '专注模式'"
-              @click="toggleFocusMode"
-            >
-              <el-icon class="mr-2px"><Aim /></el-icon>
-              {{ focusMode ? "退出专注" : "专注模式" }}
-            </el-button>
-            <el-button
-              title="从本地 .md 文件导入（支持 FrontMatter 元数据解析）"
-              @click="triggerImportMd"
-            >
-              <el-icon class="mr-2px"><Upload /></el-icon>
-              导入 .md
-            </el-button>
-            <el-button
-              title="将当前文章与元数据导出为标准 Markdown 文件"
-              @click="handleExportMd"
-            >
-              <el-icon class="mr-2px"><Download /></el-icon>
-              导出 .md
-            </el-button>
             <el-button @click="router.go(-1)">取消</el-button>
+            <!-- 仅未上线的文章（新建/草稿）提供存草稿入口：已上线的文章存草稿等于把它下线 -->
+            <el-button
+              v-if="showQuickSaveDraft"
+              :loading="saveDraftLoading"
+              title="保存为后台草稿，不会改变文章的公开状态"
+              @click="handleSaveAsDraft"
+            >
+              保存草稿
+            </el-button>
+            <el-button
+              :loading="previewLoading"
+              title="保存当前内容后，在新标签页打开带预览令牌的公开链接"
+              @click="handlePreview"
+            >
+              <el-icon class="mr-2px"><View /></el-icon>
+              预览
+            </el-button>
             <el-button
               type="primary"
               :loading="saveLoading"
@@ -66,6 +34,36 @@
             >
               {{ submitLabel }}
             </el-button>
+            <el-dropdown trigger="click" @command="handleHeaderCommand">
+              <el-button title="导入导出、专注模式等更多操作">
+                更多
+                <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="import">
+                    导入 .md
+                  </el-dropdown-item>
+                  <el-dropdown-item command="export">
+                    导出 .md
+                  </el-dropdown-item>
+                  <el-dropdown-item command="focus">
+                    {{ focusMode ? "退出专注" : "专注模式" }}
+                  </el-dropdown-item>
+                  <el-dropdown-item command="history">
+                    草稿时光机
+                  </el-dropdown-item>
+                  <template v-if="aiEnabled">
+                    <el-dropdown-item command="outline" divided>
+                      ✨ 生成大纲
+                    </el-dropdown-item>
+                    <el-dropdown-item command="publish-check">
+                      发文体检与 AI 助手
+                    </el-dropdown-item>
+                  </template>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
           </div>
         </div>
       </template>
@@ -392,6 +390,28 @@
               </div>
             </el-form-item>
 
+            <!-- 文章别名（URL slug）：留空由服务端按 hashids 生成，填写则走后端唯一性校验 -->
+            <el-form-item label="文章别名（URL）" prop="postSlug">
+              <div class="form-tip slug-preview">
+                公开链接：/post/{{ ruleForm.postSlug || "（保存时自动生成）" }}
+              </div>
+              <el-input
+                v-model="ruleForm.postSlug"
+                placeholder="留空自动生成，如 go-concurrency-101"
+                clearable
+                maxlength="80"
+              >
+                <template #append>
+                  <el-button title="按标题拼音生成别名" @click="handleGenSlug">
+                    由标题生成
+                  </el-button>
+                </template>
+              </el-input>
+              <div v-if="slugChanged" class="form-tip slug-changed-tip">
+                修改后旧链接将失效
+              </div>
+            </el-form-item>
+
             <!-- 文章封面管理器模块 -->
             <el-form-item label="文章封面" class="cover-form-item">
               <CoverManager
@@ -586,16 +606,20 @@
       :current-tags="ruleForm.tags"
       :current-category-id="ruleForm.categoryId"
       :current-cover="ruleForm.coverImage"
+      :current-slug="ruleForm.postSlug"
       :post-content="ruleForm.postContent"
       :system-tags="tags"
       :submit-loading="saveLoading"
+      :ai-enabled="aiEnabled"
       @apply="handleApplyPublishMeta"
     />
 
     <!-- 发文成功喜报弹窗 -->
     <PostPublishModal
       :visible="postPublishCelebrationVisible"
-      :is-edit="isEdit"
+      :is-edit="wasLiveBeforeSave"
+      :outcome="publishOutcome"
+      :scheduled-time="publishedScheduledTime"
       :post-id="publishedPostId"
       :post-title="publishedPostTitle"
       @continue-edit="handleContinueEdit"
@@ -645,15 +669,11 @@ import {
   nextTick
 } from "vue";
 import { useRouter, useRoute, onBeforeRouteLeave } from "vue-router";
-import type { FormInstance, FormRules } from "element-plus";
+import { ElMessageBox, type FormInstance, type FormRules } from "element-plus";
 import {
-  Aim,
+  ArrowDown,
   Close,
-  DocumentCopy,
-  Download,
-  MagicStick,
-  Tickets,
-  Upload
+  View
 } from "@element-plus/icons-vue";
 import {
   MdEditor,
@@ -664,13 +684,21 @@ import "md-editor-v3/lib/style.css";
 import "md-editor-v3/lib/preview.css";
 import { EditorView } from "@codemirror/view";
 import { useDebounceFn } from "@vueuse/core";
+import dayjs from "dayjs";
 import { message } from "@/utils/message";
 
 import { getCategoryList } from "@/api/category";
 import { getTagList } from "@/api/tag";
-import { getPost, savePost, updatePost } from "@/api/post";
+import {
+  getPost,
+  savePost,
+  updatePost,
+  createPreviewToken,
+  buildPreviewUrl
+} from "@/api/post";
 import { upload } from "@/api/common";
 import { type ProofreadItem } from "@/utils/proofread";
+import { slugify } from "@/utils/slug";
 
 // Hooks
 import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
@@ -751,13 +779,33 @@ const scheduleEnabled = ref(false);
 const scheduleTime = ref<string | number>("");
 // 编辑时文章原有的发布时间（秒），用来识别"定时文章被改成立即发布"
 const loadedPubTime = ref(0);
+// 编辑加载时文章的公开状态与原别名：决定「保存草稿」「预览」的保存策略与旧链提示
+const loadedPublished = ref<0 | 1>(0);
+const loadedSlug = ref("");
+
+// 仅未上线的文章提供「保存草稿」：已上线的文章存草稿等于把它下线
+const canSaveDraft = computed(() => !isEdit.value || loadedPublished.value !== 1);
+
+// 别名相对加载时的原值发生了修改，提示旧链接失效
+const slugChanged = computed(
+  () => !!loadedSlug.value && ruleForm.value.postSlug !== loadedSlug.value
+);
 
 // 提交按钮文案随动作变化：定时发布 / 发布（更新）/ 保存草稿
+// 主按钮文案随动作变化：定时发布 / 发布（更新）/ 保存。
+// 单选框在"草稿"时它本身就是保存草稿，所以快捷按钮不再重复出现
 const submitLabel = computed(() => {
   if (scheduleEnabled.value && scheduleTime.value) return "定时发布";
-  if (ruleForm.value.status === 1) return isEdit.value ? "更新" : "发布";
-  return "保存草稿";
+  if (ruleForm.value.status !== 1) return "保存";
+  // 选"公开"：文章此前已上线就是在更新，否则（新建或草稿）是在发布
+  return loadedPublished.value === 1 ? "更新" : "发布";
 });
+
+// 「保存草稿」快捷按钮：只对尚未上线的文章、且单选框停在"公开"时有意义——
+// 一键存成草稿而不必先把单选框拨过去
+const showQuickSaveDraft = computed(
+  () => canSaveDraft.value && ruleForm.value.status === 1
+);
 
 // 弹窗显隐控制
 const aiTplVisible = ref(false);
@@ -767,7 +815,16 @@ const publishModalVisible = ref(false);
 const postPublishCelebrationVisible = ref(false);
 const publishedPostId = ref<string | number>("");
 const publishedPostTitle = ref("");
+// 喜报弹窗形态：published 正常上线 / draft 已存草稿 / scheduled 已定时
+const publishOutcome = ref<"published" | "draft" | "scheduled">("published");
+// 本次保存之前文章是否已上线：喜报标题据此区分"发布成功"与"更新成功"
+const wasLiveBeforeSave = ref(false);
+const publishedScheduledTime = ref("");
 const showOutlineInspiration = ref(true);
+
+// 「保存草稿」「预览」按钮各自的 loading
+const saveDraftLoading = ref(false);
+const previewLoading = ref(false);
 
 // ==================== Hooks 集成 ====================
 // 1. 草稿时光机
@@ -1341,6 +1398,83 @@ const onUploadImg = async (
   }
 };
 
+// ==================== 保存相关：统一请求与三种保存模式 ====================
+// 回填 postId/postSlug 会触发表单监听，期间挂起草稿自动保存（声明提前供 requestSave 引用）
+let suppressDraftPersist = false;
+// mode 说明：
+// - normal：按表单当前选择落库（定时开关优先，其次"公开/草稿"单选）
+// - draft：强制 published=0，作为后台草稿保存，不碰发布时间
+// - keep-live：强制保持上线（published=1）。已上线的文章没有服务端草稿的概念，
+//   「预览」这类动作只能就地把当前内容更新上线，绝不能把文章带下线
+const buildSavePayload = (mode: "normal" | "draft" | "keep-live") => {
+  const payload: Record<string, any> = { ...ruleForm.value };
+  // 正文 HTML 前台是请求时现渲染的，库里那列只写不读，不再上传
+  delete payload.postContentHtml;
+  // status 列后端从不读取：可见性以 published 为准，由"文章状态"直接换算
+  delete payload.status;
+  delete payload.pubTime;
+  delete payload.published;
+  if (mode === "draft") {
+    payload.published = 0;
+    return payload;
+  }
+  if (scheduleEnabled.value && scheduleTime.value) {
+    payload.pubTime = Number(scheduleTime.value);
+    payload.published = 1;
+  } else {
+    // 新建与编辑一视同仁：选"公开"即发布，选"草稿"即下线为草稿。
+    // 此前编辑态不发送 published，把草稿改成"公开"保存后仍是草稿
+    payload.published =
+      mode === "keep-live" ? 1 : ruleForm.value.status === 1 ? 1 : 0;
+    // 原本是定时文章、这次关掉了开关：作者要的是"立即"，发布时间改为现在，
+    // 否则后端保留原来的未来时间，文章仍然到点才可见
+    if (loadedPubTime.value * 1000 > Date.now()) {
+      payload.pubTime = Math.floor(Date.now() / 1000);
+    }
+  }
+  return payload;
+};
+
+// 发送保存/更新请求并完成成功后的账务处理（回填 postId/postSlug、清本地草稿）。
+// 业务失败或网络异常（含服务端对非法别名等返回的 400 中文 message，http 封装
+// 已把它挂到 error.message 上）都统一在此弹错误提示，返回 undefined
+const requestSave = async (payload: Record<string, any>, actionText: string) => {
+  try {
+    const res = isEdit.value ? await updatePost(payload) : await savePost(payload);
+    if (res.code !== 200) {
+      message(`${actionText}失败: ${res.message || "未知错误"}`, { type: "error" });
+      return undefined;
+    }
+    await clearDraft();
+    // 记住保存前的上线状态（喜报标题用），再把"已上线"标记对齐到这次落库的结果，
+    // 同一次会话里继续编辑时按钮文案才会从"发布"变成"更新"
+    wasLiveBeforeSave.value = loadedPublished.value === 1;
+    loadedPublished.value = payload.published === 1 ? 1 : 0;
+    // 下面回填 postId/postSlug 会触发表单监听：先挂起草稿保存，否则刚提交的
+    // 内容又会被存成一份"未保存草稿"，下次进入时误提示恢复
+    suppressDraftPersist = true;
+    if (res.payload?.postId) ruleForm.value.postId = res.payload.postId;
+    if (res.payload?.postSlug) ruleForm.value.postSlug = res.payload.postSlug;
+    nextTick(() => {
+      suppressDraftPersist = false;
+    });
+    const targetSlug =
+      res.payload?.postSlug ||
+      ruleForm.value.postSlug ||
+      (route.params.id as string) ||
+      res.payload?.postId ||
+      res.payload?.id ||
+      ruleForm.value.postId ||
+      "";
+    publishedPostId.value = targetSlug;
+    publishedPostTitle.value = ruleForm.value.title;
+    return res;
+  } catch (error: any) {
+    message(`${actionText}失败: ${error?.message || error}`, { type: "error" });
+    return undefined;
+  }
+};
+
 // 提交表单
 const submitForm = async (formEl: FormInstance | undefined) => {
   if (!formEl) return;
@@ -1356,66 +1490,22 @@ const submitForm = async (formEl: FormInstance | undefined) => {
       // 结果文案在提交前定格：提交过程中开关状态可能变化
       const actionText = submitLabel.value;
       try {
-        const payload: Record<string, any> = { ...ruleForm.value };
-        // 正文 HTML 前台是请求时现渲染的，库里那列只写不读，不再上传
-        delete payload.postContentHtml;
-        // status 列后端从不读取：可见性以 published 为准，由"文章状态"直接换算
-        delete payload.status;
-        delete payload.pubTime;
-        delete payload.published;
+        const payload = buildSavePayload("normal");
+        const res = await requestSave(payload, actionText);
+        if (!res) return;
+        message(`${actionText}成功`, { type: "success" });
+        // 喜报形态按本次落库结果判定：定时优先，其次草稿，否则视为已发布
         if (scheduleEnabled.value && scheduleTime.value) {
-          payload.pubTime = Number(scheduleTime.value);
-          payload.published = 1;
+          publishOutcome.value = "scheduled";
+          publishedScheduledTime.value = dayjs
+            .unix(Number(scheduleTime.value))
+            .format("YYYY-MM-DD HH:mm");
+        } else if (payload.published === 0) {
+          publishOutcome.value = "draft";
         } else {
-          // 新建与编辑一视同仁：选"公开"即发布，选"草稿"即下线为草稿。
-          // 此前编辑态不发送 published，把草稿改成"公开"保存后仍是草稿
-          payload.published = ruleForm.value.status === 1 ? 1 : 0;
-          // 原本是定时文章、这次关掉了开关：作者要的是"立即"，发布时间改为现在，
-          // 否则后端保留原来的未来时间，文章仍然到点才可见
-          if (loadedPubTime.value * 1000 > Date.now()) {
-            payload.pubTime = Math.floor(Date.now() / 1000);
-          }
+          publishOutcome.value = "published";
         }
-
-        let res;
-        if (isEdit.value) {
-          res = await updatePost(payload);
-        } else {
-          res = await savePost(payload);
-        }
-
-        if (res.code === 200) {
-          await clearDraft();
-          message(`${actionText}成功`, {
-            type: "success"
-          });
-          const targetSlug =
-            res.payload?.postSlug ||
-            ruleForm.value.postSlug ||
-            (route.params.id as string) ||
-            res.payload?.postId ||
-            res.payload?.id ||
-            ruleForm.value.postId ||
-            "";
-          publishedPostId.value = targetSlug;
-          publishedPostTitle.value = ruleForm.value.title;
-          // 下面回填 postId/postSlug 会触发表单监听：先挂起草稿保存，否则刚提交的
-          // 内容又会被存成一份"未保存草稿"，下次进入时误提示恢复
-          suppressDraftPersist = true;
-          if (res.payload?.postId) ruleForm.value.postId = res.payload.postId;
-          if (res.payload?.postSlug) ruleForm.value.postSlug = res.payload.postSlug;
-          nextTick(() => {
-            suppressDraftPersist = false;
-          });
-          postPublishCelebrationVisible.value = true;
-        } else {
-          message(
-            `${actionText}失败: ${res.message || "未知错误"}`,
-            { type: "error" }
-          );
-        }
-      } catch (error: any) {
-        message(`操作失败: ${error?.message || error}`, { type: "error" });
+        postPublishCelebrationVisible.value = true;
       } finally {
         saveLoading.value = false;
       }
@@ -1425,8 +1515,168 @@ const submitForm = async (formEl: FormInstance | undefined) => {
   });
 };
 
+// 「保存草稿」：校验后强制以 published=0 落库，不改变作者的"公开/草稿"单选
+const handleSaveAsDraft = async () => {
+  if (!ruleFormRef.value || blockedByInlineStream()) return;
+  ruleFormRef.value.validate(async valid => {
+    if (!valid) {
+      message("表单验证失败，请检查必填项", { type: "warning" });
+      return;
+    }
+    saveDraftLoading.value = true;
+    // 保存期间把单选框临时拨到"草稿"，落库的即是草稿态；完成后恢复作者的选择，
+    // 界面不跳变（按钮文案也不会停留在"保存草稿"）
+    const prevStatus = ruleForm.value.status;
+    ruleForm.value.status = 0;
+    try {
+      const res = await requestSave(buildSavePayload("draft"), "保存草稿");
+      if (!res) return;
+      message("已保存为草稿", { type: "success" });
+      // 新建文章落库后把路由替换成编辑页：后续保存走更新，不再重复建文。
+      // 路由按完整路径作 key，替换后编辑器会整个重建，喜报弹窗留在旧实例里显示不出来，
+      // 这种情况只靠上面的成功提示
+      if (!isEdit.value && publishedPostId.value) {
+        router.replace({
+          name: "内容编辑",
+          params: { id: String(publishedPostId.value) }
+        });
+      } else {
+        publishOutcome.value = "draft";
+        postPublishCelebrationVisible.value = true;
+      }
+    } finally {
+      ruleForm.value.status = prevStatus;
+      saveDraftLoading.value = false;
+    }
+  });
+};
+
+// 「预览」：先保存再申请一次性预览令牌，用公开链接加令牌在新标签页打开。
+// 尚未上线的文章（新建/草稿）只能以草稿身份保存，绝不因预览而发布；
+// 已上线的文章没有服务端草稿的概念，预览只能就地把当前内容更新上线——这是有副作用
+// 的操作，动手前先确认
+const handlePreview = () => {
+  if (!ruleFormRef.value || blockedByInlineStream()) return;
+
+  // 新窗口必须在点击事件的调用栈里打开：浏览器只认用户手势，等保存和令牌请求
+  // 都结束再 window.open 会被当成弹窗拦截。先开一个空白页占位，拿到链接后再跳转
+  const previewWin = window.open("", "_blank");
+  if (previewWin) previewWin.opener = null;
+  const abandon = (text?: string) => {
+    previewWin?.close();
+    if (text) message(text, { type: "warning" });
+  };
+
+  ruleFormRef.value.validate(async valid => {
+    if (!valid) {
+      abandon("表单验证失败，请检查必填项");
+      return;
+    }
+    const keepLive = isEdit.value && loadedPublished.value === 1;
+    if (keepLive) {
+      try {
+        await ElMessageBox.confirm(
+          "这篇文章已发布。预览会先把当前修改保存并更新上线，再打开文章页，是否继续？",
+          "预览已发布的文章",
+          {
+            type: "warning",
+            confirmButtonText: "保存并预览",
+            cancelButtonText: "取消"
+          }
+        );
+      } catch {
+        abandon();
+        return;
+      }
+    }
+
+    previewLoading.value = true;
+    const prevStatus = ruleForm.value.status;
+    if (!keepLive) ruleForm.value.status = 0;
+    try {
+      const res = await requestSave(
+        buildSavePayload(keepLive ? "keep-live" : "draft"),
+        keepLive ? "更新" : "保存草稿"
+      );
+      if (!res) {
+        abandon();
+        return;
+      }
+      // 新文章落库后同样替换路由，避免后续保存重复建文；预览链接由当前这次调用的
+      // 闭包继续打开，不受组件重建影响
+      if (!isEdit.value && publishedPostId.value) {
+        router.replace({
+          name: "内容编辑",
+          params: { id: String(publishedPostId.value) }
+        });
+      }
+      const postId = res.payload?.postId || ruleForm.value.postId;
+      const slug = res.payload?.postSlug || ruleForm.value.postSlug;
+      if (!postId) {
+        abandon("缺少文章 ID，无法生成预览链接");
+        return;
+      }
+      try {
+        const tokenRes = await createPreviewToken(postId);
+        const token = tokenRes.payload?.token;
+        if (tokenRes.code !== 200 || !token) {
+          abandon();
+          message(tokenRes.message || "获取预览令牌失败", { type: "error" });
+          return;
+        }
+        const url = buildPreviewUrl(slug, token);
+        if (previewWin) {
+          previewWin.location.replace(url);
+        } else {
+          // 占位页被拦截时退回到直接打开（部分浏览器对刚发生的点击留有短暂的宽松窗口）
+          window.open(url, "_blank", "noopener");
+        }
+      } catch (error: any) {
+        abandon();
+        message(`获取预览链接失败: ${error?.message || error}`, { type: "error" });
+      }
+    } finally {
+      ruleForm.value.status = prevStatus;
+      previewLoading.value = false;
+    }
+  });
+};
+
+// 「更多」下拉动作分发：全部复用既有的处理函数
+const handleHeaderCommand = (command: string) => {
+  switch (command) {
+    case "import":
+      triggerImportMd();
+      break;
+    case "export":
+      handleExportMd();
+      break;
+    case "focus":
+      toggleFocusMode();
+      break;
+    case "history":
+      openHistoryModal();
+      break;
+    case "outline":
+      openOutlineDialog();
+      break;
+    case "publish-check":
+      openPublishModal();
+      break;
+  }
+};
+
+// 由标题生成文章别名：标题为空时只提示不动作
+const handleGenSlug = () => {
+  const slug = slugify(ruleForm.value.title);
+  if (!slug) {
+    message("请先填写文章标题，再由标题生成别名", { type: "warning" });
+    return;
+  }
+  ruleForm.value.postSlug = slug;
+};
+
 // 监听表单改动自动保存草稿
-let suppressDraftPersist = false;
 watch(
   ruleForm,
   () => {
@@ -1487,6 +1737,9 @@ const initData = async () => {
 
         // 只有发布时间还在未来的才是定时发布；已发布文章编辑时不自动打开开关
         loadedPubTime.value = p.pubTime || 0;
+        // 记住加载时的公开状态与原别名：「保存草稿」是否可见、别名改动提示都以此为基准
+        loadedPublished.value = p.published === 1 ? 1 : 0;
+        loadedSlug.value = ruleForm.value.postSlug;
         if (p.published === 1 && loadedPubTime.value * 1000 > Date.now()) {
           scheduleEnabled.value = true;
           scheduleTime.value = p.pubTime;
@@ -1636,6 +1889,16 @@ onBeforeUnmount(() => {
     color: var(--el-color-success);
     margin-left: 6px;
   }
+}
+
+/* 别名公开链接预览与"旧链接失效"提示 */
+.slug-preview {
+  margin-top: 0;
+  width: 100%;
+}
+
+.slug-changed-tip {
+  color: var(--el-color-warning);
 }
 
 .radio-group-block {
