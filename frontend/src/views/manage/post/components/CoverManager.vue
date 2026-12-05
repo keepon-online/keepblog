@@ -162,6 +162,7 @@ import { getRandomCover } from "@/api/post";
 import { getToken } from "@/utils/auth";
 import { message } from "@/utils/message";
 import { apiOrigin } from "@/utils/apiOrigin";
+import { compressImage } from "@/utils/imageCompress";
 
 const props = defineProps<{
   modelValue: string;
@@ -184,19 +185,27 @@ const randomCoverLoading = ref(false);
 const urlPopoverVisible = ref(false);
 const customImageUrl = ref("");
 
-const beforeUpload = (file: File) => {
-  const isImage = file.type.startsWith("image/");
-  const isLt5M = file.size / 1024 / 1024 < 5;
-
-  if (!isImage) {
+// 上传前校验并压缩：返回的文件会替换掉待上传的原文件。体积上限按服务端的 10MB 把关
+// （压缩前放宽到 10MB，手机照片压完通常只剩零头；压完仍超限才拦）
+const beforeUpload = async (file: File) => {
+  if (!file.type.startsWith("image/")) {
     message("只能上传图片文件", { type: "error" });
     return false;
   }
-  if (!isLt5M) {
-    message("图片大小不能超过 5MB", { type: "error" });
+  if (file.size / 1024 / 1024 >= 10) {
+    message("图片大小不能超过 10MB", { type: "error" });
     return false;
   }
-  return true;
+  const result = await compressImage(file);
+  if (result.file.size / 1024 / 1024 >= 10) {
+    message("图片压缩后仍超过 10MB，请换一张或先自行缩小", { type: "error" });
+    return false;
+  }
+  if (result.compressed) {
+    const saved = Math.round((1 - result.sizeRatio) * 100);
+    message(`封面已压缩（体积减少约 ${saved}%）`, { type: "info" });
+  }
+  return result.file;
 };
 
 const handleUploadSuccess = (res: any) => {

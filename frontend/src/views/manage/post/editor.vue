@@ -746,6 +746,7 @@ import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
 import { useServerDraft } from "./hooks/useServerDraft";
 import { useMdIO } from "./hooks/useMdIO";
 import { installEditorMarkdownExtensions } from "@/utils/editorMarkdown";
+import { compressImages, summarizeCompression } from "@/utils/imageCompress";
 import { useAiStreaming } from "./hooks/useAiStreaming";
 import { useProofreadHighlight, proofreadStateField } from "./hooks/useProofreadHighlight";
 import { captureSelection } from "./hooks/editorSelection";
@@ -1483,34 +1484,37 @@ const onHtmlChanged = (html: string) => {
 
 const onGetCatalog = () => {};
 
-const onUploadImg = async (
-  files: File[],
-  callback: (urls: string[]) => void
-) => {
-  try {
-    const res = await Promise.all(
-      files.map(file => {
-        return new Promise<string>((resolve, reject) => {
-          const form = new FormData();
-          form.append("file", file);
-          upload(form)
-            .then(res => {
-              if (res.code === 200) {
-                resolve(res.payload);
-              } else {
-                reject(new Error(res.message || "上传失败"));
-              }
-            })
-            .catch(error => reject(error));
-        });
-      })
-    );
-    callback(res);
-  } catch (e: any) {
-    message(e?.message || "上传图片失败", { type: "error" });
+// 正文图片上传：先压缩再上传，逐张独立结算——一张失败不拖累其余
+const onUploadImg = async (files: File[], callback: (urls: string[]) => void) => {
+  const results = await compressImages(files);
+  const summary = summarizeCompression(results);
+  if (summary) message(summary, { type: "info" });
+
+  const settled = await Promise.allSettled(
+    results.map(async ({ file }) => {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await upload(form);
+      if (res.code === 200 && res.payload) {
+        return res.payload;
+      }
+      throw new Error(res.message || "上传失败");
+    })
+  );
+  // 编辑器只在回调时才把图片写进正文：回调里给几张就插入几张，
+  // 所以失败的那几张不会留下悬空的占位
+  const urls = settled.flatMap(item => (item.status === "fulfilled" ? [item.value] : []));
+  if (urls.length > 0) callback(urls);
+
+  const failed = settled.length - urls.length;
+  if (failed === settled.length) {
+    message("上传图片失败，请检查网络或稍后重试", { type: "error" });
+  } else if (failed > 0) {
+    message(`${failed} 张图片上传失败，其余 ${urls.length} 张已插入`, {
+      type: "warning"
+    });
   }
 };
-
 // ==================== 保存相关：统一请求与保存模式 ====================
 // 回填 postId/postSlug 会触发表单监听，期间挂起草稿自动保存（声明提前供 requestSave 引用）
 let suppressDraftPersist = false;
