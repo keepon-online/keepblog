@@ -7,7 +7,19 @@
     <el-card class="editor-card">
       <template #header>
         <div class="card-header">
-          <span class="card-title">{{ isEdit ? "编辑文章" : "新增文章" }}</span>
+          <span class="card-title">
+            {{ isEdit ? "编辑文章" : "新增文章" }}
+            <!-- 当前内容与最近一次显式保存不一致时亮出提醒（新空文章不亮） -->
+            <el-tag
+              v-if="hasUnpublishedChanges"
+              size="small"
+              type="warning"
+              effect="plain"
+              class="ml-2"
+            >
+              有未发布的修改
+            </el-tag>
+          </span>
           <div class="header-actions">
             <el-button @click="router.go(-1)">取消</el-button>
             <!-- 仅未上线的文章（新建/草稿）提供存草稿入口：已上线的文章存草稿等于把它下线 -->
@@ -278,6 +290,26 @@
                 <span v-if="draftSavedAtText" class="draft-indicator">
                   · 草稿自动保存于 {{ draftSavedAtText }}
                 </span>
+                <!-- 服务端工作草稿的自动保存状态 -->
+                <span v-if="serverSaveStatus === 'saving'" class="draft-indicator">
+                  · 正在保存到服务器…
+                </span>
+                <span
+                  v-else-if="serverSaveStatus === 'saved' && serverSavedAtText"
+                  class="draft-indicator"
+                >
+                  · 已自动保存到服务器 {{ serverSavedAtText }}
+                </span>
+                <el-button
+                  v-if="serverSaveStatus === 'error'"
+                  link
+                  type="danger"
+                  size="small"
+                  class="ml-2"
+                  @click="retryServerDraftSave"
+                >
+                  自动保存到服务器失败 · 重试
+                </el-button>
                 <el-button
                   link
                   type="primary"
@@ -567,14 +599,16 @@
       @close="floatingAiBarVisible = false"
     />
 
-    <!-- 草稿时光机快照对比弹窗 -->
+    <!-- 草稿时光机：发布版本（服务端）与本地快照两个页签 -->
     <DraftHistoryModal
       v-model:visible="historyModalVisible"
       :revisions="revisionHistory"
       :current-content="ruleForm.postContent"
+      :server-post-id="historyPostId"
       @restore="restoreRevision"
       @delete="deleteRevision"
       @clear-all="clearAllRevisions"
+      @server-restore="handleServerRevisionRestore"
     />
 
     <!-- AI 指令模板管理弹窗 -->
@@ -694,14 +728,22 @@ import {
   savePost,
   updatePost,
   createPreviewToken,
-  buildPreviewUrl
+  buildPreviewUrl,
+  restoreRevision as restorePostRevision,
+  type PostPayload
 } from "@/api/post";
 import { upload } from "@/api/common";
 import { type ProofreadItem } from "@/utils/proofread";
+import {
+  isConflictError,
+  parseConflictVersion,
+  resolveSaveChannel
+} from "@/utils/serverDraft";
 import { slugify } from "@/utils/slug";
 
 // Hooks
 import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
+import { useServerDraft } from "./hooks/useServerDraft";
 import { useMdIO } from "./hooks/useMdIO";
 import { installEditorMarkdownExtensions } from "@/utils/editorMarkdown";
 import { useAiStreaming } from "./hooks/useAiStreaming";
@@ -732,8 +774,21 @@ const ruleFormRef = ref<FormInstance>();
 const saveLoading = ref(false);
 const editorRef = ref<any>(null);
 
-const isEdit = computed(() => !!route.params.id);
-const currentPostId = computed(() => (route.params.id as string) || undefined);
+// 服务端草稿建号后的数字 id：新文章首次自动保存后就地升级为"编辑"态，
+// 保存请求切到更新通道，但路由要等下一次显式保存成功才同步
+const serverPostId = ref<number | undefined>(undefined);
+const currentPostId = computed(() =>
+  serverPostId.value != null
+    ? String(serverPostId.value)
+    : (route.params.id as string) || undefined
+);
+const isEdit = computed(() => !!currentPostId.value);
+// 路由上原本的文章标识：判断"URL 是否还停留在新增页"要用它而不是 isEdit
+const routePostId = computed(() => (route.params.id as string) || undefined);
+// 乐观锁基线：详情/建号/显式保存/版本恢复都会推进它
+const postVersion = ref(0);
+// 表单加载完成前不允许自动保存，避免把空表单或详情加载中的中间态存上服务器
+const formReady = ref(false);
 
 // 专注模式
 const focusMode = ref(false);
@@ -956,6 +1011,56 @@ function blockedByInlineStream() {
   message("AI 续写进行中，请先停止或等待完成", { type: "warning" });
   return true;
 }
+
+// ==================== 服务端草稿：自动保存与工作草稿 ====================
+// 服务端草稿内容回填表单：只覆盖有值的字段，缺省字段保留详情内容
+const applyServerDraftPayload = (payload: PostPayload) => {
+  const d = payload || ({} as PostPayload);
+  if (d.title != null) ruleForm.value.title = d.title;
+  if (d.postContent != null) ruleForm.value.postContent = d.postContent;
+  if (d.summary != null) ruleForm.value.summary = d.summary;
+  if (Array.isArray(d.tags)) ruleForm.value.tags = [...d.tags];
+  if (d.categoryId != null) ruleForm.value.categoryId = d.categoryId;
+  if (d.coverImage != null) ruleForm.value.coverImage = d.coverImage;
+  if (d.series != null) ruleForm.value.series = d.series;
+  if (d.type != null) ruleForm.value.type = d.type;
+  if (d.postSlug != null) ruleForm.value.postSlug = d.postSlug;
+};
+
+const {
+  serverPostSlug,
+  saveStatus: serverSaveStatus,
+  serverSavedAtText,
+  hasServerDirty,
+  hasUnpublishedChanges,
+  markDirty: markServerDraftDirty,
+  flush: flushServerDraft,
+  retry: retryServerDraftSave,
+  markExplicitSaved,
+  checkServerDraft
+} = useServerDraft({
+  ruleForm,
+  serverPostId,
+  postVersion,
+  // 提交、快捷存草稿、预览任一在途或表单未就绪时都不自动保存
+  canAutosave: () =>
+    formReady.value &&
+    !inlineStreaming.value &&
+    !saveLoading.value &&
+    !saveDraftLoading.value &&
+    !previewLoading.value,
+  applyPayload: applyServerDraftPayload,
+  // 建号后把数字 id 回填表单：后续显式保存走更新通道时请求体能定位到文章，
+  // 发布版本列表也要靠它拉取
+  onDraftCreated: info => {
+    ruleForm.value.postId = info.postId;
+  }
+});
+
+// 发布版本列表的目标文章数字 id：详情回填、显式保存或服务端草稿建号后可用
+const historyPostId = computed<number | undefined>(
+  () => ruleForm.value.postId ?? serverPostId.value
+);
 
 const openFloatingAiBar = (view: EditorView) => {
   if (!aiEnabled.value) return;
@@ -1243,7 +1348,9 @@ function handleApplyPublishMeta(payload: {
 
 function handleContinueEdit() {
   postPublishCelebrationVisible.value = false;
-  if (!isEdit.value && publishedPostId.value) {
+  // URL 还停留在新增页时同步为编辑页（服务端草稿建号后的编辑态不算数，看路由）；
+  // 已经是编辑页则原地继续写
+  if (!routePostId.value && publishedPostId.value) {
     router.replace({
       name: "内容编辑",
       params: { id: String(publishedPostId.value) }
@@ -1267,6 +1374,12 @@ function handleWriteAnother() {
     coverImage: "",
     series: ""
   };
+  // 就地重置上一篇的会话状态：建号 id、版本基线与保存基准都不能泄漏到新文章
+  serverPostId.value = undefined;
+  postVersion.value = 0;
+  loadedPublished.value = 0;
+  loadedSlug.value = "";
+  markExplicitSaved();
   clearDecorations();
   router.push({ path: "/manage/editor" });
 }
@@ -1398,15 +1511,14 @@ const onUploadImg = async (
   }
 };
 
-// ==================== 保存相关：统一请求与三种保存模式 ====================
+// ==================== 保存相关：统一请求与保存模式 ====================
 // 回填 postId/postSlug 会触发表单监听，期间挂起草稿自动保存（声明提前供 requestSave 引用）
 let suppressDraftPersist = false;
 // mode 说明：
 // - normal：按表单当前选择落库（定时开关优先，其次"公开/草稿"单选）
 // - draft：强制 published=0，作为后台草稿保存，不碰发布时间
-// - keep-live：强制保持上线（published=1）。已上线的文章没有服务端草稿的概念，
-//   「预览」这类动作只能就地把当前内容更新上线，绝不能把文章带下线
-const buildSavePayload = (mode: "normal" | "draft" | "keep-live") => {
+// 注：预览不再落库（改走服务端工作草稿），曾经的 keep-live 模式随之移除
+const buildSavePayload = (mode: "normal" | "draft") => {
   const payload: Record<string, any> = { ...ruleForm.value };
   // 正文 HTML 前台是请求时现渲染的，库里那列只写不读，不再上传
   delete payload.postContentHtml;
@@ -1416,31 +1528,97 @@ const buildSavePayload = (mode: "normal" | "draft" | "keep-live") => {
   delete payload.published;
   if (mode === "draft") {
     payload.published = 0;
-    return payload;
-  }
-  if (scheduleEnabled.value && scheduleTime.value) {
+  } else if (scheduleEnabled.value && scheduleTime.value) {
     payload.pubTime = Number(scheduleTime.value);
     payload.published = 1;
   } else {
     // 新建与编辑一视同仁：选"公开"即发布，选"草稿"即下线为草稿。
     // 此前编辑态不发送 published，把草稿改成"公开"保存后仍是草稿
-    payload.published =
-      mode === "keep-live" ? 1 : ruleForm.value.status === 1 ? 1 : 0;
+    payload.published = ruleForm.value.status === 1 ? 1 : 0;
     // 原本是定时文章、这次关掉了开关：作者要的是"立即"，发布时间改为现在，
     // 否则后端保留原来的未来时间，文章仍然到点才可见
     if (loadedPubTime.value * 1000 > Date.now()) {
       payload.pubTime = Math.floor(Date.now() / 1000);
     }
   }
+  // 乐观锁：带上当前已知版本号，服务端发现版本已前进时返回 409。
+  // 以"文章是否已落库"来判断：已落库文章的版本号从 0 起，0 也必须带——按版本号
+  // 是否大于 0 来判断的话，从未更新过的文章永远检测不到冲突。新文章没有版本号，不带
+  if (currentPostId.value != null) {
+    payload.version = postVersion.value;
+  }
   return payload;
+};
+
+// 版本冲突（HTTP 409 或业务码 409）统一入口：弹「重新加载 / 覆盖保存」。
+// 覆盖保存以服务端当前版本为基线原地重试一次；关闭弹窗视为放弃本次保存
+const handleSaveConflict = async (
+  payload: Record<string, any>,
+  actionText: string,
+  currentVersion: number | undefined,
+  allowRetry: boolean
+): Promise<any> => {
+  let overwrite = false;
+  try {
+    await ElMessageBox.confirm(
+      "文章已在别处被修改。重新加载会丢弃当前未保存的修改；覆盖则以你现在的内容为准。",
+      "保存冲突",
+      {
+        type: "warning",
+        confirmButtonText: "重新加载",
+        cancelButtonText: "覆盖保存",
+        distinguishCancelAndClose: true
+      }
+    );
+  } catch (action) {
+    // cancel = 覆盖保存；close（× / Esc）= 放弃，保留当前编辑内容
+    if (action !== "cancel") return undefined;
+    overwrite = true;
+  }
+  if (!overwrite) {
+    // 重新加载：整页刷新拿回服务端最新内容（未保存改动会先留在本地草稿）
+    window.location.reload();
+    return undefined;
+  }
+  if (!allowRetry) {
+    // 只重试一次：再冲突说明又有人在编辑，继续覆盖只会反复丢别人的改动
+    message("文章又在别处被修改，覆盖保存未成功，请刷新后重试", { type: "error" });
+    return undefined;
+  }
+  // 覆盖保存：以服务端当前版本为基线重试一次
+  if (typeof currentVersion === "number") {
+    postVersion.value = currentVersion;
+    payload.version = currentVersion;
+  }
+  return requestSave(payload, actionText, false);
 };
 
 // 发送保存/更新请求并完成成功后的账务处理（回填 postId/postSlug、清本地草稿）。
 // 业务失败或网络异常（含服务端对非法别名等返回的 400 中文 message，http 封装
 // 已把它挂到 error.message 上）都统一在此弹错误提示，返回 undefined
-const requestSave = async (payload: Record<string, any>, actionText: string) => {
+const requestSave = async (
+  payload: Record<string, any>,
+  actionText: string,
+  allowConflictRetry = true
+) => {
   try {
-    const res = isEdit.value ? await updatePost(payload) : await savePost(payload);
+    // 保存通道由"服务端草稿是否已建号 / 路由是否带 id"决定：
+    // 新文章自动保存建号后，即使路由还是新增页也走更新，避免重复建文
+    const channel = resolveSaveChannel({
+      serverPostId: serverPostId.value ?? null,
+      routePostId: routePostId.value
+    });
+    const res =
+      channel === "update" ? await updatePost(payload) : await savePost(payload);
+    if (res.code === 409) {
+      // 个别网关把冲突包成 200 + 业务码 409：与 HTTP 409 走同一处理
+      return handleSaveConflict(
+        payload,
+        actionText,
+        (res.payload as any)?.currentVersion,
+        allowConflictRetry
+      );
+    }
     if (res.code !== 200) {
       message(`${actionText}失败: ${res.message || "未知错误"}`, { type: "error" });
       return undefined;
@@ -1455,6 +1633,12 @@ const requestSave = async (payload: Record<string, any>, actionText: string) => 
     suppressDraftPersist = true;
     if (res.payload?.postId) ruleForm.value.postId = res.payload.postId;
     if (res.payload?.postSlug) ruleForm.value.postSlug = res.payload.postSlug;
+    // 推进乐观锁基线，并把已保存内容登记为两个保存基线：
+    // 服务端已清空工作草稿，自动保存不会对相同内容立刻再存一遍
+    if (typeof res.payload?.version === "number") {
+      postVersion.value = res.payload.version;
+    }
+    markExplicitSaved();
     nextTick(() => {
       suppressDraftPersist = false;
     });
@@ -1470,6 +1654,16 @@ const requestSave = async (payload: Record<string, any>, actionText: string) => 
     publishedPostTitle.value = ruleForm.value.title;
     return res;
   } catch (error: any) {
+    // http 封装把非 2xx 以 axios error 抛出：409 时响应体里带 currentVersion
+    const currentVersion = parseConflictVersion(error);
+    if (currentVersion != null || isConflictError(error)) {
+      return handleSaveConflict(
+        payload,
+        actionText,
+        currentVersion ?? undefined,
+        allowConflictRetry
+      );
+    }
     message(`${actionText}失败: ${error?.message || error}`, { type: "error" });
     return undefined;
   }
@@ -1532,10 +1726,11 @@ const handleSaveAsDraft = async () => {
       const res = await requestSave(buildSavePayload("draft"), "保存草稿");
       if (!res) return;
       message("已保存为草稿", { type: "success" });
-      // 新建文章落库后把路由替换成编辑页：后续保存走更新，不再重复建文。
+      // URL 还停留在新增页（含服务端草稿已建号但尚未同步 URL 的情况）时，
+      // 显式保存成功后把路由替换成编辑页：后续保存走更新，不再重复建文。
       // 路由按完整路径作 key，替换后编辑器会整个重建，喜报弹窗留在旧实例里显示不出来，
       // 这种情况只靠上面的成功提示
-      if (!isEdit.value && publishedPostId.value) {
+      if (!routePostId.value && publishedPostId.value) {
         router.replace({
           name: "内容编辑",
           params: { id: String(publishedPostId.value) }
@@ -1551,10 +1746,9 @@ const handleSaveAsDraft = async () => {
   });
 };
 
-// 「预览」：先保存再申请一次性预览令牌，用公开链接加令牌在新标签页打开。
-// 尚未上线的文章（新建/草稿）只能以草稿身份保存，绝不因预览而发布；
-// 已上线的文章没有服务端草稿的概念，预览只能就地把当前内容更新上线——这是有副作用
-// 的操作，动手前先确认
+// 「预览」：把当前内容写入服务端工作草稿（不触碰文章行，已上线的文章也不会被
+// 改动或下线），再申请一次性预览令牌，用公开链接加令牌在新标签页打开——
+// 服务端带令牌渲染时读工作草稿。因此预览对草稿、定时与已上线的文章都是无副作用的
 const handlePreview = () => {
   if (!ruleFormRef.value || blockedByInlineStream()) return;
 
@@ -1572,48 +1766,30 @@ const handlePreview = () => {
       abandon("表单验证失败，请检查必填项");
       return;
     }
-    const keepLive = isEdit.value && loadedPublished.value === 1;
-    if (keepLive) {
-      try {
-        await ElMessageBox.confirm(
-          "这篇文章已发布。预览会先把当前修改保存并更新上线，再打开文章页，是否继续？",
-          "预览已发布的文章",
-          {
-            type: "warning",
-            confirmButtonText: "保存并预览",
-            cancelButtonText: "取消"
-          }
-        );
-      } catch {
-        abandon();
-        return;
-      }
-    }
-
+    // 先把未保存的改动落到服务端工作草稿（新文章此时完成建号；内容没变则跳过），
+    // 之后再挂起 previewLoading：自动保存的放行条件包含它，先挂起会把这次 flush 一并拦下
+    const flushed = await flushServerDraft();
     previewLoading.value = true;
-    const prevStatus = ruleForm.value.status;
-    if (!keepLive) ruleForm.value.status = 0;
     try {
-      const res = await requestSave(
-        buildSavePayload(keepLive ? "keep-live" : "draft"),
-        keepLive ? "更新" : "保存草稿"
-      );
-      if (!res) {
-        abandon();
+      const postId = serverPostId.value ?? ruleForm.value.postId;
+      if (!flushed && !postId) {
+        abandon("缺少文章 ID，无法生成预览链接");
         return;
       }
-      // 新文章落库后同样替换路由，避免后续保存重复建文；预览链接由当前这次调用的
-      // 闭包继续打开，不受组件重建影响
-      if (!isEdit.value && publishedPostId.value) {
+      // 新文章建号后把路由同步为编辑页（与显式保存一致，组件会重建）；
+      // 预览链接由当前这次调用的闭包继续打开，不受组件重建影响
+      if (!routePostId.value && postId) {
         router.replace({
           name: "内容编辑",
-          params: { id: String(publishedPostId.value) }
+          params: { id: String(postId) }
         });
       }
-      const postId = res.payload?.postId || ruleForm.value.postId;
-      const slug = res.payload?.postSlug || ruleForm.value.postSlug;
-      if (!postId) {
-        abandon("缺少文章 ID，无法生成预览链接");
+      // 预览链接必须用文章行上的别名：表单里改过但未保存的别名只存在于工作草稿，
+      // 用它拼链接会 404
+      const slug =
+        serverPostSlug.value || loadedSlug.value || ruleForm.value.postSlug;
+      if (!postId || !slug) {
+        abandon("缺少文章别名，无法生成预览链接");
         return;
       }
       try {
@@ -1636,10 +1812,47 @@ const handlePreview = () => {
         message(`获取预览链接失败: ${error?.message || error}`, { type: "error" });
       }
     } finally {
-      ruleForm.value.status = prevStatus;
       previewLoading.value = false;
     }
   });
+};
+
+// 「发布版本」恢复：恢复接口只回新版本号不回内容，成功后重新拉详情回填表单
+//（发布状态字段由服务端保证不动）。随后清掉本地草稿并把两个保存基准对齐到
+// 恢复后的内容，避免自动保存把刚恢复的内容当成未发布修改再存一遍
+const handleServerRevisionRestore = async (revisionId: number) => {
+  const postId = historyPostId.value;
+  if (!postId || blockedByInlineStream()) return;
+  try {
+    const res = await restorePostRevision(postId, revisionId);
+    if (res.code !== 200) {
+      message(res.message || "恢复版本失败", { type: "error" });
+      return;
+    }
+    if (typeof res.payload?.version === "number") {
+      postVersion.value = res.payload.version;
+    }
+    const detailRes = await getPost(postId);
+    if (detailRes.code === 200 && detailRes.payload) {
+      const p = detailRes.payload;
+      ruleForm.value.title = p.title || "";
+      ruleForm.value.postContent = p.postContent || "";
+      ruleForm.value.summary = p.summary || "";
+      ruleForm.value.tags = Array.isArray(p.tags)
+        ? p.tags.map((t: any) => t.tagName || t)
+        : [];
+      ruleForm.value.categoryId = p.categoryId;
+      ruleForm.value.coverImage = p.coverImage || "";
+      ruleForm.value.series = p.series || "";
+      ruleForm.value.type = p.type ?? 1;
+      ruleForm.value.postSlug = p.postSlug || ruleForm.value.postSlug;
+    }
+    await clearDraft();
+    markExplicitSaved();
+    message("已恢复此版本", { type: "success" });
+  } catch (error: any) {
+    message(`恢复版本失败: ${error?.message || error}`, { type: "error" });
+  }
 };
 
 // 「更多」下拉动作分发：全部复用既有的处理函数
@@ -1676,25 +1889,29 @@ const handleGenSlug = () => {
   ruleForm.value.postSlug = slug;
 };
 
-// 监听表单改动自动保存草稿
+// 监听表单改动自动保存草稿（本地 IndexedDB + 服务端工作草稿两路）。
+// 服务端一路是否真的发请求由 hook 内部的脏判断把关，这里只负责调度
 watch(
   ruleForm,
   () => {
     if (suppressDraftPersist) return;
     markDraftDirty();
     persistDraftDebounced();
+    markServerDraftDirty();
   },
   { deep: true }
 );
 
-// 离开保护：切到后台其它页面前，把尚未落盘的改动立即写入本地草稿再放行；
-// 关闭/刷新页签时，只有最近一次防抖还没写盘的改动才触发浏览器原生提示
+// 离开保护：切到后台其它页面前，把尚未落盘的改动立即写入本地草稿，
+// 并补一次服务端草稿保存（防抖窗口内的改动不因切页丢失）再放行；
+// 关闭/刷新页签时，只有本地草稿或服务端草稿还有待写内容才触发浏览器原生提示
 onBeforeRouteLeave(async () => {
   await flushDraftBeforeLeave();
+  await flushServerDraft();
 });
 
 const onBeforeUnload = (event: BeforeUnloadEvent) => {
-  if (!draftPending.value) return;
+  if (!draftPending.value && !hasServerDirty.value) return;
   event.preventDefault();
   event.returnValue = "";
 };
@@ -1745,9 +1962,28 @@ const initData = async () => {
           scheduleTime.value = p.pubTime;
         }
 
-        // 接口返回的是秒级时间戳（lastModifiedTime），换算成毫秒再与草稿比较
+        // 乐观锁基线与两个保存基准都先对齐线上内容：
+        // 没动过的文章不应被视为"有未发布的修改"，自动保存也不会空跑
+        postVersion.value = typeof p.version === "number" ? p.version : 0;
+        // 已有文章也要登记数字 id：自动保存据此判断"是给这篇文章存工作草稿"还是
+        // "新文章首次落库"。此前只在新建建号时赋值，从列表进入后改一个字就会被
+        // 当成新文章，另存出一篇重复的草稿
+        serverPostId.value = typeof p.postId === "number" ? p.postId : undefined;
+        markExplicitSaved();
+
+        // 检查服务端工作草稿：有未发布的修改时弹「继续编辑 / 丢弃修改」，
+        // 继续会回填草稿内容并把自动保存基准对齐到草稿
+        const draftInfo = await checkServerDraft(p.postId);
+        // 本地草稿提示去重：发现服务端草稿时以草稿时间为界，早于它的本地草稿
+        // 会被 tryRestoreDraft 静默丢弃，避免连弹两个恢复提示
         await tryRestoreDraft(
-          p.lastModifiedTime ? p.lastModifiedTime * 1000 : undefined
+          draftInfo
+            ? draftInfo.updateTime
+              ? draftInfo.updateTime * 1000
+              : undefined
+            : p.lastModifiedTime
+              ? p.lastModifiedTime * 1000
+              : undefined
         );
       }
     } catch (e) {
@@ -1756,6 +1992,8 @@ const initData = async () => {
   } else {
     await tryRestoreDraft();
   }
+  // 表单（含草稿恢复）就绪：从现在起才允许服务端自动保存
+  formReady.value = true;
 };
 
 onMounted(() => {

@@ -138,7 +138,8 @@ onMounted(() => {
   if (id) {
     getPost(id).then(res => {
       if (res.code === 200) {
-        ruleForm.value = res.payload;
+        // 详情字段比本页表单宽（版本号、发布字段等），按需取用即可
+        ruleForm.value = res.payload as any;
       }
     });
   }
