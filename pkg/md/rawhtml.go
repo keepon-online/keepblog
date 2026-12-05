@@ -53,6 +53,11 @@ func (n *rawHTMLBlockNode) Kind() ast.NodeKind {
 	return kindRawHTMLBlock
 }
 
+// IsRaw 声明本节点不含行内内容，内容按原文输出。
+func (n *rawHTMLBlockNode) IsRaw() bool {
+	return true
+}
+
 func (n *rawHTMLBlockNode) Dump(source []byte, level int) {
 	ast.DumpHelper(n, source, level, nil, nil)
 }

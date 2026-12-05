@@ -55,6 +55,12 @@ func (n *mathBlockNode) Kind() ast.NodeKind {
 	return kindMathBlock
 }
 
+// IsRaw 声明本节点不含行内内容。否则 goldmark 会把多行公式收集到的行再当行内
+// 解析一遍挂成子节点——渲染时被跳过，但字数统计与摘要会读到公式源码。
+func (n *mathBlockNode) IsRaw() bool {
+	return true
+}
+
 func (n *mathBlockNode) Dump(source []byte, level int) {
 	ast.DumpHelper(n, source, level, nil, nil)
 }
