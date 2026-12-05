@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"gitee.com/jieepre/keepblog/config"
+
 	"github.com/gookit/slog"
 )
 
@@ -39,15 +41,21 @@ func GetPixabayImage() string {
 	return ""
 }
 
-// Pixabay 获取图片
+// Pixabay 获取图片。API key 改由配置文件提供（此前硬编码在源码里，
+// 仓库公开即泄露）；未配置时直接返回，不发无 key 的请求（Pixabay 会
+// 拒绝该请求，白等一轮超时），由调用方回退到内置壁纸源。
 func Pixabay() *PixabayResp {
+	cfg := config.Get().Pixabay
+	if cfg == nil || cfg.Key == "" {
+		return nil
+	}
 	//设置请求参数
 	pixabayRequest := PixabayRequest{
 		Category:      "nature",
 		Colors:        "",
 		EditorsChoice: true,
 		ImageType:     "photo",
-		Key:           "36601714-193669790ec12a6f183afc0f1",
+		Key:           cfg.Key,
 		Lang:          "zh",
 		MinHeight:     "800",
 		MinWidth:      "1280",

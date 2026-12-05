@@ -32,6 +32,13 @@ type Configs struct {
 	Ipdb     *ipdb     `yaml:"ipdb"`
 	Notify   *notify   `yaml:"notify"`
 	Ai       *ai       `yaml:"ai"`
+	Pixabay  *pixabay  `yaml:"pixabay"`
+}
+
+// pixabay 后台"随机封面"用的 Pixabay API key；留空则不请求 Pixabay，
+// 回退到内置壁纸源。key 曾硬编码在源码里，随仓库公开即泄露，故移入配置。
+type pixabay struct {
+	Key string `yaml:"key"`
 }
 
 // jwt 签发配置
@@ -279,6 +286,9 @@ func setDefaults() {
 	viper.SetDefault("jwt.secret", "")
 	viper.SetDefault("hashids.salt", "")
 	viper.SetDefault("ipdb.updateUrl", "")
+
+	// Pixabay 默认未配置 key：后台随机封面回退到内置壁纸源
+	viper.SetDefault("pixabay.key", "")
 }
 
 // ValidateConfig 验证配置

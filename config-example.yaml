@@ -89,3 +89,8 @@ notify:
     token: ""
     chatId: ""
 
+# 后台"随机封面"用的 Pixabay API key（在 https://pixabay.com/api/docs/ 免费申请）。
+# 留空则不请求 Pixabay，随机封面回退到内置壁纸源。
+pixabay:
+  key: ""
+

@@ -16,6 +16,10 @@ func TestLoadAndGet(t *testing.T) {
 	if cfg.Http.Port == "" {
 		t.Error("http.port 应有默认值")
 	}
+	// Pixabay 段同样要求加载后非 nil（有默认值），pkg/image.go 依赖该约定判空
+	if cfg.Pixabay == nil {
+		t.Fatal("Load 后 Pixabay 配置不应为 nil（有默认值）")
+	}
 
 	// 幂等：重复 Load 不报错
 	if err := Load(); err != nil {

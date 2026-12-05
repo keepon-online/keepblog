@@ -11,19 +11,17 @@ import (
 	"gitee.com/jieepre/keepblog/internal/model"
 	inpkg "gitee.com/jieepre/keepblog/internal/pkg"
 	"gitee.com/jieepre/keepblog/internal/pkg/querybuilder"
-	postService "gitee.com/jieepre/keepblog/internal/service/post"
 	"gitee.com/jieepre/keepblog/pkg/area"
 	"github.com/go-co-op/gocron"
 	"github.com/gookit/slog"
 )
 
-// Timer 启动定时任务（搜索引擎推送 21:00、封面更新 23:30、IP 库更新 03:00、
+// Timer 启动定时任务（搜索引擎推送 21:00、IP 库更新 03:00、
 // IP 查询基线统计快照 03:10），返回调度器供应用优雅退出时停止。
 func Timer() *gocron.Scheduler {
 	slog.Info("定时任务启动")
 	s := gocron.NewScheduler(time.Local)
 	_, _ = s.Every(1).Day().At("21:00").Do(pushSearchEngines)
-	_, _ = s.Every(1).Day().At("23:30").Do(updateCoverTask)
 	_, _ = s.Every(1).Day().At("03:00").Do(updateIPDBTask)
 	_, _ = s.Every(1).Day().At("03:10").Do(area.LogStatsSnapshot)
 	s.StartAsync()
@@ -78,13 +76,4 @@ func updateIPDBTask() {
 		return
 	}
 	slog.Infof("定时更新 IP 数据库成功")
-}
-func updateCoverTask() {
-	slog.Infof("定时开始运行")
-	var content []model.Post
-	global.GORM.Table(model.TPostsTable).Where(querybuilder.VisibleWhere("")+" AND is_deleted=0", querybuilder.VisibleNow()).Find(&content)
-	for _, post := range content {
-		_ = postService.NewPostService(global.GORM).UpdatePostCoverImag(int(post.PostId))
-	}
-	slog.Infof("定时任务更新cover结束")
 }
