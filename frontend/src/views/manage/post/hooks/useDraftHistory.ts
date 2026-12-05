@@ -116,11 +116,32 @@ export function useDraftHistory(
     }
   };
 
-  // 防抖 2s 自动保存
-  const persistDraftDebounced = useDebounceFn(() => {
-    if (!draftRestored.value) return;
-    persistDraftImmediately(false);
-  }, 2000);
+  // 自上次落盘后又有改动（防抖尚未触发）；关闭页签时据此决定是否提示
+  const draftPending = ref(false);
+  const markDraftDirty = () => {
+    draftPending.value = true;
+  };
+
+  // 防抖 2s 自动保存。续写等场景会持续产生改动，单纯防抖会被一直重置，
+  // 最长 5s 必落盘一次，避免长时间流式输出期间草稿始终没有写入。
+  const persistDraftDebounced = useDebounceFn(
+    () => {
+      // 内容太短不落盘时也要清掉待落盘标记，否则关闭页签会一直弹提示
+      draftPending.value = false;
+      if (!draftRestored.value) return;
+      persistDraftImmediately(false);
+    },
+    2000,
+    { maxWait: 5000 }
+  );
+
+  // 路由离开前调用：有尚未落盘的改动就立即写盘再放行，不打断操作。
+  // 没有待落盘改动时不写，避免把刚提交成功的内容又存成一份"未保存草稿"。
+  const flushDraftBeforeLeave = async () => {
+    if (!draftPending.value) return;
+    draftPending.value = false;
+    await persistDraftImmediately(false);
+  };
 
   // 手动保存草稿（包含生成历史快照）
   const handleSaveDraft = async () => {
@@ -130,7 +151,8 @@ export function useDraftHistory(
     });
   };
 
-  // 尝试恢复草稿提示
+  // 尝试恢复草稿提示。remoteUpdateTime 为服务端最后修改时间（毫秒）：
+  // 服务端不早于本地草稿说明草稿已过时，直接丢弃不再提示。
   const tryRestoreDraft = async (remoteUpdateTime?: number) => {
     let draft: PostDraft | null = null;
     try {
@@ -154,12 +176,15 @@ export function useDraftHistory(
 
     const minutes = Math.max(1, Math.round((Date.now() - draft.savedAt) / 60000));
     try {
+      // distinguishCancelAndClose：「丢弃草稿」与关闭（× / Esc）是两个动作，
+      // 关闭即"稍后再说"，草稿原样保留
       await ElMessageBox.confirm(
-        `检测到 ${minutes} 分钟前的未保存本地草稿，是否恢复？选择「丢弃」将清除该草稿。`,
+        `检测到 ${minutes} 分钟前的未保存本地草稿，是否恢复？「丢弃草稿」会清除它；点右上角 × 或按 Esc 可稍后再决定。`,
         "恢复草稿",
         {
           confirmButtonText: "恢复草稿",
           cancelButtonText: "丢弃草稿",
+          distinguishCancelAndClose: true,
           type: "info"
         }
       );
@@ -246,10 +271,13 @@ export function useDraftHistory(
     draftSavedAt,
     draftSavedAtText,
     draftRestored,
+    draftPending,
     historyModalVisible,
     revisionHistory,
     persistDraftImmediately,
     persistDraftDebounced,
+    markDraftDirty,
+    flushDraftBeforeLeave,
     handleSaveDraft,
     tryRestoreDraft,
     clearDraft,

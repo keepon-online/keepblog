@@ -64,7 +64,7 @@
               :loading="saveLoading"
               @click="submitForm(ruleFormRef)"
             >
-              {{ isEdit ? "更新" : "发布" }}
+              {{ submitLabel }}
             </el-button>
           </div>
         </div>
@@ -486,10 +486,10 @@
                     style="width: 100%"
                   />
                   <div v-if="scheduleEnabled" class="form-tip">
-                    保存后文章进入“已发布”状态，到所选时间才对访客可见
+                    保存后进入定时状态，到所选时间才对访客可见
                   </div>
                   <div v-else class="form-tip">
-                    保存后仍为草稿状态，发布请在文章列表操作
+                    「公开」保存后立即对访客可见，「草稿」仅后台可见
                   </div>
                 </el-form-item>
               </el-col>
@@ -707,7 +707,7 @@ import {
   onBeforeUnmount,
   nextTick
 } from "vue";
-import { useRouter, useRoute } from "vue-router";
+import { useRouter, useRoute, onBeforeRouteLeave } from "vue-router";
 import type { FormInstance, FormRules } from "element-plus";
 import {
   Aim,
@@ -743,7 +743,7 @@ import { detectCodeBlock, guessLanguage, wrapCodeFence } from "@/utils/codeBlock
 import { resolveApplyRange, type DocRange } from "@/utils/textRange";
 
 // Hooks
-import { useDraftHistory } from "./hooks/useDraftHistory";
+import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
 import { useAiStreaming } from "./hooks/useAiStreaming";
 import { useProofreadHighlight, proofreadStateField } from "./hooks/useProofreadHighlight";
 
@@ -811,6 +811,15 @@ const currentCategoryName = computed(() => {
 // 定时发布
 const scheduleEnabled = ref(false);
 const scheduleTime = ref<string | number>("");
+// 编辑时文章原有的发布时间（秒），用来识别"定时文章被改成立即发布"
+const loadedPubTime = ref(0);
+
+// 提交按钮文案随动作变化：定时发布 / 发布（更新）/ 保存草稿
+const submitLabel = computed(() => {
+  if (scheduleEnabled.value && scheduleTime.value) return "定时发布";
+  if (ruleForm.value.status === 1) return isEdit.value ? "更新" : "发布";
+  return "保存草稿";
+});
 
 // 弹窗显隐控制
 const aiTplVisible = ref(false);
@@ -831,17 +840,26 @@ const mdFileInputRef = ref<HTMLInputElement | null>(null);
 // 1. 草稿时光机
 const {
   draftSavedAtText,
+  draftPending,
   historyModalVisible,
   revisionHistory,
   persistDraftDebounced,
+  markDraftDirty,
+  flushDraftBeforeLeave,
   handleSaveDraft,
   tryRestoreDraft,
   clearDraft,
   openHistoryModal,
-  restoreRevision,
+  restoreRevision: restoreRevisionFromSnapshot,
   deleteRevision,
   clearAllRevisions
 } = useDraftHistory(currentPostId, ruleForm, isEdit);
+
+// 续写进行中不允许用快照覆盖正文
+const restoreRevision = (rev: DraftRevision) => {
+  if (blockedByInlineStream()) return;
+  restoreRevisionFromSnapshot(rev);
+};
 
 // 2. AI 流式服务
 const {
@@ -1914,16 +1932,28 @@ const submitForm = async (formEl: FormInstance | undefined) => {
   await formEl.validate(async (valid) => {
     if (valid) {
       saveLoading.value = true;
+      // 结果文案在提交前定格：提交过程中开关状态可能变化
+      const actionText = submitLabel.value;
       try {
         const payload: Record<string, any> = { ...ruleForm.value };
+        // 正文 HTML 前台是请求时现渲染的，库里那列只写不读，不再上传
+        delete payload.postContentHtml;
+        // status 列后端从不读取：可见性以 published 为准，由"文章状态"直接换算
+        delete payload.status;
         delete payload.pubTime;
         delete payload.published;
         if (scheduleEnabled.value && scheduleTime.value) {
           payload.pubTime = Number(scheduleTime.value);
           payload.published = 1;
-        } else if (!isEdit.value) {
-          // 新建文章：若状态为公开(1)，默认发布 published=1；若为草稿(0)，则 published=0
+        } else {
+          // 新建与编辑一视同仁：选"公开"即发布，选"草稿"即下线为草稿。
+          // 此前编辑态不发送 published，把草稿改成"公开"保存后仍是草稿
           payload.published = ruleForm.value.status === 1 ? 1 : 0;
+          // 原本是定时文章、这次关掉了开关：作者要的是"立即"，发布时间改为现在，
+          // 否则后端保留原来的未来时间，文章仍然到点才可见
+          if (loadedPubTime.value * 1000 > Date.now()) {
+            payload.pubTime = Math.floor(Date.now() / 1000);
+          }
         }
 
         let res;
@@ -1935,7 +1965,7 @@ const submitForm = async (formEl: FormInstance | undefined) => {
 
         if (res.code === 200) {
           await clearDraft();
-          message(`${isEdit.value ? "更新" : "发布"}文章成功`, {
+          message(`${actionText}成功`, {
             type: "success"
           });
           const targetSlug =
@@ -1948,12 +1978,18 @@ const submitForm = async (formEl: FormInstance | undefined) => {
             "";
           publishedPostId.value = targetSlug;
           publishedPostTitle.value = ruleForm.value.title;
+          // 下面回填 postId/postSlug 会触发表单监听：先挂起草稿保存，否则刚提交的
+          // 内容又会被存成一份"未保存草稿"，下次进入时误提示恢复
+          suppressDraftPersist = true;
           if (res.payload?.postId) ruleForm.value.postId = res.payload.postId;
           if (res.payload?.postSlug) ruleForm.value.postSlug = res.payload.postSlug;
+          nextTick(() => {
+            suppressDraftPersist = false;
+          });
           postPublishCelebrationVisible.value = true;
         } else {
           message(
-            `${isEdit.value ? "更新" : "发布"}文章失败: ${res.message || "未知错误"}`,
+            `${actionText}失败: ${res.message || "未知错误"}`,
             { type: "error" }
           );
         }
@@ -1969,13 +2005,28 @@ const submitForm = async (formEl: FormInstance | undefined) => {
 };
 
 // 监听表单改动自动保存草稿
+let suppressDraftPersist = false;
 watch(
   ruleForm,
   () => {
+    if (suppressDraftPersist) return;
+    markDraftDirty();
     persistDraftDebounced();
   },
   { deep: true }
 );
+
+// 离开保护：切到后台其它页面前，把尚未落盘的改动立即写入本地草稿再放行；
+// 关闭/刷新页签时，只有最近一次防抖还没写盘的改动才触发浏览器原生提示
+onBeforeRouteLeave(async () => {
+  await flushDraftBeforeLeave();
+});
+
+const onBeforeUnload = (event: BeforeUnloadEvent) => {
+  if (!draftPending.value) return;
+  event.preventDefault();
+  event.returnValue = "";
+};
 
 // 初始化数据
 const initData = async () => {
@@ -2004,7 +2055,8 @@ const initData = async () => {
           categoryId: p.categoryId,
           tags: Array.isArray(p.tags) ? p.tags.map((t: any) => t.tagName || t) : [],
           summary: p.summary || "",
-          status: p.status ?? 1,
+          // 单选框表示可见性，按真实发布状态回显；status 列后端不读，不能作为依据
+          status: p.published === 1 ? 1 : 0,
           type: p.type ?? 1,
           postContent: p.postContent || "",
           postContentHtml: p.postContentHtml || "",
@@ -2012,12 +2064,17 @@ const initData = async () => {
           series: p.series || ""
         };
 
-        if (p.published === 1 && p.pubTime) {
+        // 只有发布时间还在未来的才是定时发布；已发布文章编辑时不自动打开开关
+        loadedPubTime.value = p.pubTime || 0;
+        if (p.published === 1 && loadedPubTime.value * 1000 > Date.now()) {
           scheduleEnabled.value = true;
           scheduleTime.value = p.pubTime;
         }
 
-        await tryRestoreDraft(p.updateTime ? new Date(p.updateTime).getTime() : undefined);
+        // 接口返回的是秒级时间戳（lastModifiedTime），换算成毫秒再与草稿比较
+        await tryRestoreDraft(
+          p.lastModifiedTime ? p.lastModifiedTime * 1000 : undefined
+        );
       }
     } catch (e) {
       console.warn("获取文章详情失败", e);
@@ -2028,11 +2085,13 @@ const initData = async () => {
 };
 
 onMounted(() => {
+  window.addEventListener("beforeunload", onBeforeUnload);
   initData();
 });
 
 // 离开页面时中止进行中的 AI 流，避免流回调继续写已销毁的编辑器实例
 onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", onBeforeUnload);
   stopInline();
   stopAI();
 });
