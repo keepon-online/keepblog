@@ -6993,6 +6993,51 @@ h1.page-title+.tag-cloud-list {
   color: inherit;
 }
 
+/* GitHub 风格提示块：引用块首行是 > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION] */
+#article-container .markdown-alert {
+  margin: 0 0 20px;
+  padding: 12px 16px 12px 40px;
+  border: none;
+  border-left: 4px solid #57606a;
+  border-radius: 4px;
+  background: rgba(87, 96, 106, 0.06);
+  font-style: normal;
+  color: var(--font-color);
+}
+
+#article-container .markdown-alert-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+
+#article-container .markdown-alert > p {
+  margin: 0;
+}
+
+#article-container .markdown-alert-tip {
+  border-color: #2da44e;
+  background: rgba(45, 164, 78, 0.08);
+}
+
+#article-container .markdown-alert-important {
+  border-color: #8250df;
+  background: rgba(130, 80, 223, 0.08);
+}
+
+#article-container .markdown-alert-warning {
+  border-color: #d4a72c;
+  background: rgba(212, 167, 44, 0.1);
+}
+
+#article-container .markdown-alert-caution {
+  border-color: #cf222e;
+  background: rgba(207, 34, 46, 0.08);
+}
+
+[data-theme='dark'] #article-container .markdown-alert {
+  background: rgba(255, 255, 255, 0.05);
+}
+
 .utterances,
 .fb-comments iframe {
   width: 100% !important;

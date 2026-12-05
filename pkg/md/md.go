@@ -123,6 +123,8 @@ func initEngines() {
 				),
 				parser.WithASTTransformers(
 					util.Prioritized(linkAndImageEnhancer{}, 100),
+					util.Prioritized(alertEnhancer{}, 200),
+					util.Prioritized(rawHTMLAllowEnhancer{}, 300),
 				),
 			),
 			goldmark.WithRendererOptions(
@@ -130,6 +132,8 @@ func initEngines() {
 				renderer.WithNodeRenderers(
 					util.Prioritized(&scriptRenderer{}, 500),
 					util.Prioritized(&mathRenderer{}, 500),
+					util.Prioritized(&alertRenderer{}, 500),
+					util.Prioritized(&rawHTMLRenderer{}, 500),
 				),
 			),
 			goldmark.WithExtensions(
