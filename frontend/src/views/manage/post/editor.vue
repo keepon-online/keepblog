@@ -224,105 +224,23 @@
                   @input="handleEditorInput"
                 >
                   <template #defToolbars>
-                    <DropdownToolbar
+                    <AiToolbarMenu
                       v-if="aiEnabled"
-                      title="AI 助手"
                       :visible="aiMenuVisible"
-                      :on-change="(v: boolean) => (aiMenuVisible = v)"
-                    >
-                      <template #trigger>
-                        <span class="ai-toolbar-trigger">✨ AI</span>
-                      </template>
-                      <template #overlay>
-                        <ul class="ai-menu-overlay">
-                          <!-- 自由指令输入框（Ask AI） -->
-                          <li class="ai-menu-custom-box" @click.stop>
-                            <div class="ai-custom-prompt-wrap">
-                              <el-input
-                                v-model="aiCustomPrompt"
-                                size="small"
-                                placeholder="对选中内容提要求（Enter发送）"
-                                clearable
-                                :disabled="aiQuotaExhausted"
-                                @keydown.enter.stop="runCustomSelectionPrompt"
-                              >
-                                <template #suffix>
-                                  <el-icon
-                                    class="ai-send-icon"
-                                    :class="{ active: !!aiCustomPrompt.trim() }"
-                                    @click.stop="runCustomSelectionPrompt"
-                                  >
-                                    <Promotion />
-                                  </el-icon>
-                                </template>
-                              </el-input>
-                              <div class="ai-quick-tags">
-                                <span
-                                  v-for="tag in aiQuickPromptTags"
-                                  :key="tag"
-                                  class="ai-quick-tag"
-                                  @click.stop="applyQuickPrompt(tag)"
-                                >
-                                  {{ tag }}
-                                </span>
-                              </div>
-                            </div>
-                          </li>
-                          <li
-                            v-for="m in aiMenuData"
-                            :key="m.value"
-                            :class="{ disabled: aiQuotaExhausted }"
-                            @click="onAiMenuClick(m)"
-                          >
-                            {{ m.label }}
-                          </li>
-                          <li class="ai-menu-divider" />
-                          <li class="ai-menu-section-header">
-                            <span class="ai-section-title">💻 代码块助手</span>
-                          </li>
-                          <li
-                            v-for="c in aiCodeMenuData"
-                            :key="c.value"
-                            :class="{ disabled: aiQuotaExhausted }"
-                            @click="onAiCodeMenuClick(c)"
-                          >
-                            {{ c.label }}
-                          </li>
-                          <li class="ai-menu-divider" />
-                          <li
-                            v-if="aiModelOptions.length > 1"
-                            class="ai-menu-models"
-                            @click.stop
-                          >
-                            <span class="ai-menu-quota">模型</span>
-                            <div class="ai-model-chips">
-                              <span
-                                v-for="mo in aiModelOptions"
-                                :key="mo.name"
-                                class="ai-model-chip"
-                                :class="{
-                                  active:
-                                    (aiModelChoice || 'default') === mo.name
-                                }"
-                                :title="mo.model"
-                                @click="setAIModel(mo.name)"
-                              >
-                                {{ mo.name === "default" ? mo.model : mo.name }}
-                              </span>
-                            </div>
-                          </li>
-                          <li
-                            class="ai-menu-action"
-                            @click="openTplDialog"
-                          >
-                            自定义指令模板
-                          </li>
-                          <li v-if="aiQuotaText" class="ai-menu-quota">
-                            {{ aiQuotaText }}
-                          </li>
-                        </ul>
-                      </template>
-                    </DropdownToolbar>
+                      v-model:custom-prompt="aiCustomPrompt"
+                      :text-menu="aiMenuData"
+                      :code-menu="aiCodeMenuData"
+                      :model-options="aiModelOptions"
+                      :current-model="aiModelChoice"
+                      :quota-exhausted="aiQuotaExhausted"
+                      :quota-text="aiQuotaText"
+                      @update:visible="(v: boolean) => (aiMenuVisible = v)"
+                      @select="onAiMenuClick"
+                      @select-code="onAiCodeMenuClick"
+                      @update:current-model="setAIModel"
+                      @send="applyQuickPrompt"
+                      @open-templates="openTplDialog"
+                    />
                   </template>
                 </MdEditor>
 
@@ -715,38 +633,36 @@ import {
   DocumentCopy,
   Download,
   MagicStick,
-  Promotion,
   Tickets,
   Upload
 } from "@element-plus/icons-vue";
 import {
   MdEditor,
-  DropdownToolbar,
   config,
   type ToolbarNames
 } from "md-editor-v3";
 import "md-editor-v3/lib/style.css";
 import "md-editor-v3/lib/preview.css";
 import { EditorView } from "@codemirror/view";
-import { Annotation, EditorState } from "@codemirror/state";
 import { useDebounceFn } from "@vueuse/core";
-import { ElMessageBox } from "element-plus";
+import { message } from "@/utils/message";
 
 import { getCategoryList } from "@/api/category";
 import { getTagList } from "@/api/tag";
 import { getPost, savePost, updatePost } from "@/api/post";
 import { upload } from "@/api/common";
-import { message } from "@/utils/message";
-import { streamAIEdit } from "@/api/ai";
-import { parseProofreadOutput, type ProofreadItem } from "@/utils/proofread";
-import { detectCodeBlock, guessLanguage, wrapCodeFence } from "@/utils/codeBlock";
-import { resolveApplyRange, type DocRange } from "@/utils/textRange";
+import { type ProofreadItem } from "@/utils/proofread";
 
 // Hooks
 import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
 import { useMdIO } from "./hooks/useMdIO";
 import { useAiStreaming } from "./hooks/useAiStreaming";
 import { useProofreadHighlight, proofreadStateField } from "./hooks/useProofreadHighlight";
+import { captureSelection } from "./hooks/editorSelection";
+import { useInlineContinue } from "./hooks/useInlineContinue";
+import { useAiWriteback } from "./hooks/useAiWriteback";
+import { useAiMetaGen } from "./hooks/useAiMetaGen";
+import { useAiMenu } from "./hooks/useAiMenu";
 
 // Components
 import CoverManager from "./components/CoverManager.vue";
@@ -760,6 +676,7 @@ import ProofreadHoverCard from "./components/ProofreadHoverCard.vue";
 import SlashCommand, { type SlashCommandItem } from "./components/SlashCommand.vue";
 import AiFloatingBar from "./components/AiFloatingBar.vue";
 import AiResultDrawer from "./components/AiResultDrawer.vue";
+import AiToolbarMenu from "./components/AiToolbarMenu.vue";
 
 const router = useRouter();
 const route = useRoute();
@@ -830,8 +747,6 @@ const publishModalVisible = ref(false);
 const postPublishCelebrationVisible = ref(false);
 const publishedPostId = ref<string | number>("");
 const publishedPostTitle = ref("");
-const codeConvertVisible = ref(false);
-const targetConvertLang = ref("TypeScript");
 const showOutlineInspiration = ref(true);
 
 // ==================== Hooks 集成 ====================
@@ -938,10 +853,32 @@ const slashFilterText = ref("");
 const ghostTipVisible = ref(false);
 const ghostTipPos = ref({ top: 0, left: 0 });
 
-// 续写流式插入的事务标记与编辑锁：续写进行中只放行带标记的事务，其余改动
-// 文档的操作一律拦截。插入点是裸偏移量，期间一旦有别的编辑就会错位写到别处。
-const inlineChange = Annotation.define<boolean>();
-let inlineStreamLocked = false;
+// Tab 智能续写（幽灵胶囊 / Slash 命令 / AI 菜单共用）：inlineStreamLock 会被
+// 下面的 config() 立即放进扩展列表，所以必须先于 config() 初始化
+const {
+  inlineStreaming,
+  inlineDoneTip,
+  inlineReasoning,
+  inlineUndoable,
+  inlineStreamLock,
+  runContinue,
+  stopInline,
+  undoInline,
+  retryInline
+} = useInlineContinue({
+  editorRef,
+  ruleForm,
+  aiQuotaExhausted,
+  aiModelChoice,
+  onDone: refreshAIStatus
+});
+
+// 续写进行中时，其它会改写正文或回写选区的操作一律拦下并提示
+function blockedByInlineStream() {
+  if (!inlineStreaming.value) return false;
+  message("AI 续写进行中，请先停止或等待完成", { type: "warning" });
+  return true;
+}
 
 const openFloatingAiBar = (view: EditorView) => {
   if (!aiEnabled.value) return;
@@ -988,17 +925,7 @@ config({
         type: "keyHandler",
         extension: keyHandler
       },
-      {
-        type: "inlineStreamLock",
-        extension: EditorState.transactionFilter.of(tr => {
-          if (!tr.docChanged || !inlineStreamLocked || tr.annotation(inlineChange)) {
-            return tr;
-          }
-          // 续写期间作者继续输入：视为停止续写，这一次按键被吞掉，之后恢复编辑
-          setTimeout(stopInline, 0);
-          return [];
-        })
-      }
+      inlineStreamLock
     ];
   }
 });
@@ -1096,7 +1023,7 @@ const handleSelectSlashCommand = (cmd: SlashCommandItem) => {
 };
 
 const handleFloatingAiSubmit = (payload: { prompt: string; task?: string; model?: string }) => {
-  const sel = captureSelection();
+  const sel = captureSelection(editorRef);
   const text = sel?.text || ruleForm.value.postContent;
   startAiStream(
     {
@@ -1115,551 +1042,62 @@ const handleFloatingAiSubmit = (payload: { prompt: string; task?: string; model?
   );
 };
 
-// ==================== 选区捕获与常用 AI 动作 ====================
-function captureSelection() {
-  const view = editorRef.value?.getEditorView?.();
-  const sel = view?.state?.selection?.main;
-  if (!view || !sel) return null;
-  return {
-    view,
-    from: sel.from,
-    to: sel.to,
-    text: view.state.sliceDoc(sel.from, sel.to)
-  };
-}
+// ==================== AI 结果回写正文 ====================
+const { applyAIResult, insertBelowAIResult, copyAIResult } = useAiWriteback({
+  editorRef,
+  ruleForm,
+  aiOriginalSelection,
+  aiSelRange,
+  aiResultText,
+  aiDrawerVisible,
+  canWrite: () => !blockedByInlineStream()
+});
 
-// 续写状态
-const inlineStreaming = ref(false);
-const inlineDoneTip = ref("");
-const inlineReasoning = ref("");
-const inlineUndoable = ref(false);
-let inlineAbort: (() => void) | null = null;
-let inlineInsertedRange: { from: number; to: number } | null = null;
-// 实际写入的续写文本，撤销前用它确认这段内容没被手动改过
-let inlineInsertedText = "";
+// ==================== AI 元数据生成（标题 / 标签 / 摘要） ====================
+const {
+  titlePopoverVisible,
+  aiTitleLoading,
+  aiTitleCandidates,
+  generateTitle,
+  applyTitle,
+  tagsPopoverVisible,
+  aiTagsLoading,
+  aiTagCandidates,
+  generateTags,
+  applyTag,
+  aiSummaryLoading,
+  generateSummary
+} = useAiMetaGen({
+  ruleForm,
+  aiModelChoice,
+  refreshAIStatus
+});
 
-// 续写进行中时，其它会改写正文或回写选区的操作一律拦下并提示
-function blockedByInlineStream() {
-  if (!inlineStreaming.value) return false;
-  message("AI 续写进行中，请先停止或等待完成", { type: "warning" });
-  return true;
-}
-
-function runContinue() {
-  if (aiQuotaExhausted.value) {
-    message("今日 AI 调用配额已用完", { type: "warning" });
-    return;
-  }
-  // Tab 幽灵胶囊与 AI 菜单可能连点：已在续写时不重复发起第二条流
-  if (inlineStreaming.value) return;
-  const view = editorRef.value?.getEditorView?.();
-  if (!view) return;
-
-  const sel = view.state.selection.main;
-  const insertPos = sel.head;
-  const beforeText = view.state.sliceDoc(0, insertPos);
-  const afterText = view.state.sliceDoc(insertPos);
-
-  inlineStreaming.value = true;
-  inlineDoneTip.value = "";
-  inlineReasoning.value = "";
-  inlineUndoable.value = false;
-  inlineInsertedRange = { from: insertPos, to: insertPos };
-  inlineInsertedText = "";
-  inlineStreamLocked = true;
-
-  let currentEnd = insertPos;
-
-  inlineAbort = streamAIEdit(
-    {
-      task: "continue",
-      before: beforeText,
-      after: afterText,
-      title: ruleForm.value.title,
-      series: ruleForm.value.series,
-      model: aiModelChoice.value === "default" ? undefined : aiModelChoice.value
-    },
-    {
-      onDelta: delta => {
-        view.dispatch({
-          changes: { from: currentEnd, insert: delta },
-          selection: { anchor: currentEnd + delta.length },
-          scrollIntoView: true,
-          annotations: inlineChange.of(true)
-        });
-        currentEnd += delta.length;
-        inlineInsertedText += delta;
-        if (inlineInsertedRange) inlineInsertedRange.to = currentEnd;
-      },
-      onReasoning: r => {
-        inlineReasoning.value += r;
-      },
-      onDone: () => {
-        finishInline("AI 续写完成");
-        refreshAIStatus();
-      },
-      onError: err => {
-        finishInline("续写失败");
-        message(err || "续写中断", { type: "error" });
-      }
-    }
-  );
-}
-
-function stopInline() {
-  inlineAbort?.();
-  // 手动停止时已写入的部分保留，同样可以一键撤销
-  finishInline("已停止续写");
-}
-
-// 收尾：解锁编辑器、同步表单，有内容写入才允许撤销
-function finishInline(tip: string) {
-  inlineAbort = null;
-  inlineStreamLocked = false;
-  inlineStreaming.value = false;
-  inlineDoneTip.value = tip;
-  const view = editorRef.value?.getEditorView?.();
-  if (view) ruleForm.value.postContent = view.state.doc.toString();
-  inlineUndoable.value = !!inlineInsertedRange && inlineInsertedText.length > 0;
-}
-
-function undoInline() {
-  const view = editorRef.value?.getEditorView?.();
-  if (!view || !inlineInsertedRange) return;
-  const { from, to } = inlineInsertedRange;
-
-  // 续写结束后作者可能又动过这段内容：与写入时不一致就不自动删除
-  if (view.state.sliceDoc(from, to) !== inlineInsertedText) {
-    message("续写内容已被手动修改，无法自动撤销，请手动处理", {
-      type: "warning"
-    });
-    inlineUndoable.value = false;
-    return;
-  }
-
-  view.dispatch({
-    changes: { from, to, insert: "" },
-    selection: { anchor: from }
-  });
-  ruleForm.value.postContent = view.state.doc.toString();
-  inlineUndoable.value = false;
-  inlineDoneTip.value = "已撤销续写内容";
-}
-
-function retryInline() {
-  undoInline();
-  runContinue();
-}
-
-// 把抽屉结果定位到当前文档：无选区时取光标处，有选区时先校验快照是否仍然有效
-function resolveApplyTarget(view, sel: ReturnType<typeof captureSelection>): DocRange | null {
-  if (!aiOriginalSelection.value) {
-    const cursor = sel?.to ?? view.state.doc.length;
-    return { from: cursor, to: cursor };
-  }
-
-  const target = resolveApplyRange(
-    view.state.doc.toString(),
-    aiSelRange.value,
-    aiOriginalSelection.value
-  );
-  if (target.kind === "exact") return target;
-  if (target.kind === "relocated") {
-    message("原选区的位置已变动，已按原文内容重新定位", { type: "info" });
-    return target;
-  }
-
-  ElMessageBox.confirm(
-    "原文在生成期间已被修改，无法定位到原来的选区。是否改为在光标处插入？",
-    "无法定位原选区",
-    {
-      confirmButtonText: "在光标处插入",
-      cancelButtonText: "取消",
-      type: "warning"
-    }
-  )
-    .then(() => {
-      const cursor = captureSelection()?.to ?? view.state.doc.length;
-      const text = aiResultText.value;
-      view.dispatch({
-        changes: { from: cursor, insert: text },
-        selection: { anchor: cursor + text.length },
-        scrollIntoView: true
-      });
-      ruleForm.value.postContent = view.state.doc.toString();
-      aiDrawerVisible.value = false;
-      message("已在光标处插入生成内容", { type: "success" });
-    })
-    .catch(() => {});
-  return null;
-}
-
-// 应用抽屉结果回写选区
-function applyAIResult() {
-  const view = editorRef.value?.getEditorView?.();
-  if (!view || !aiResultText.value || blockedByInlineStream()) return;
-
-  const target = resolveApplyTarget(view, captureSelection());
-  if (!target) return;
-
-  view.dispatch({
-    changes: { from: target.from, to: target.to, insert: aiResultText.value },
-    selection: { anchor: target.from + aiResultText.value.length },
-    scrollIntoView: true
-  });
-
-  ruleForm.value.postContent = view.state.doc.toString();
-  aiDrawerVisible.value = false;
-  message("已应用 AI 内容至选区", { type: "success" });
-}
-
-function insertBelowAIResult() {
-  const view = editorRef.value?.getEditorView?.();
-  if (!view || !aiResultText.value || blockedByInlineStream()) return;
-
-  const target = resolveApplyTarget(view, captureSelection());
-  if (!target) return;
-  const insertText = "\n\n" + aiResultText.value;
-
-  view.dispatch({
-    changes: { from: target.to, insert: insertText },
-    selection: { anchor: target.to + insertText.length },
-    scrollIntoView: true
-  });
-
-  ruleForm.value.postContent = view.state.doc.toString();
-  aiDrawerVisible.value = false;
-  message("已在下方插入生成内容", { type: "success" });
-}
-
-function copyAIResult() {
-  if (!aiResultText.value) return;
-  navigator.clipboard.writeText(aiResultText.value);
-  message("已复制到剪贴板", { type: "success" });
-}
-
-// 标题生成
-const titlePopoverVisible = ref(false);
-const aiTitleLoading = ref(false);
-const aiTitleCandidates = ref<string[]>([]);
-
-function generateTitle() {
-  if (!ruleForm.value.postContent.trim()) {
-    message("请先输入正文内容，以便 AI 准确提炼标题", { type: "warning" });
-    return;
-  }
-  aiTitleLoading.value = true;
-  aiTitleCandidates.value = [];
-  let acc = "";
-
-  streamAIEdit(
-    {
-      task: "title",
-      digest: ruleForm.value.postContent,
-      model: aiModelChoice.value === "default" ? undefined : aiModelChoice.value
-    },
-    {
-      onDelta: d => (acc += d),
-      onDone: () => {
-        aiTitleLoading.value = false;
-        aiTitleCandidates.value = acc
-          .split("\n")
-          .map(x => x.replace(/^[-*\d.、\s]+/, "").trim())
-          .filter(Boolean)
-          .slice(0, 5);
-        refreshAIStatus();
-      },
-      onError: () => {
-        aiTitleLoading.value = false;
-      }
-    }
-  );
-}
-
-function applyTitle(t: string) {
-  ruleForm.value.title = t;
-  titlePopoverVisible.value = false;
-  message("已应用标题", { type: "success" });
-}
-
-// 标签生成
-const tagsPopoverVisible = ref(false);
-const aiTagsLoading = ref(false);
-const aiTagCandidates = ref<string[]>([]);
-
-function generateTags() {
-  if (!ruleForm.value.postContent.trim()) {
-    message("请先输入正文内容", { type: "warning" });
-    return;
-  }
-  aiTagsLoading.value = true;
-  aiTagCandidates.value = [];
-  let acc = "";
-
-  streamAIEdit(
-    {
-      task: "tags",
-      digest: ruleForm.value.postContent,
-      title: ruleForm.value.title,
-      model: aiModelChoice.value === "default" ? undefined : aiModelChoice.value
-    },
-    {
-      onDelta: d => (acc += d),
-      onDone: () => {
-        aiTagsLoading.value = false;
-        aiTagCandidates.value = acc
-          .split("\n")
-          .map(x => x.replace(/^[-*\d.、\s]+/, "").trim())
-          .filter(Boolean)
-          .slice(0, 8);
-        refreshAIStatus();
-      },
-      onError: () => {
-        aiTagsLoading.value = false;
-      }
-    }
-  );
-}
-
-function applyTag(t: string) {
-  if (!ruleForm.value.tags.includes(t)) {
-    ruleForm.value.tags.push(t);
-  }
-}
-
-// 摘要提炼
-const aiSummaryLoading = ref(false);
-
-function generateSummary() {
-  if (!ruleForm.value.postContent.trim()) {
-    message("请先输入正文内容", { type: "warning" });
-    return;
-  }
-  aiSummaryLoading.value = true;
-  let acc = "";
-
-  streamAIEdit(
-    {
-      task: "summary",
-      digest: ruleForm.value.postContent,
-      model: aiModelChoice.value === "default" ? undefined : aiModelChoice.value
-    },
-    {
-      onDelta: d => (acc += d),
-      onDone: () => {
-        aiSummaryLoading.value = false;
-        if (acc.trim()) ruleForm.value.summary = acc.trim();
-        refreshAIStatus();
-      },
-      onError: () => {
-        aiSummaryLoading.value = false;
-      }
-    }
-  );
-}
-
-// Toolbar 菜单项
-const aiMenuVisible = ref(false);
-const aiCustomPrompt = ref("");
-const aiQuickPromptTags = [
-  "转为表格",
-  "提炼核心要点",
-  "生成 Mermaid 流程图",
-  "为代码添加注释",
-  "排查代码 Bug",
-  "更口语化"
-];
-
-const aiMenuData = [
-  { label: "✨ 智能润色", value: "polish" },
-  { label: "✍️ 深度续写", value: "continue" },
-  { label: "🔍 全文校对 (错别字/语病)", value: "proofread" },
-  { label: "💡 提炼摘要", value: "summary" },
-  { label: "📑 生成文章大纲", value: "outline" },
-  { label: "⚡ 精简内容", value: "shorten" },
-  { label: "📖 丰富扩写", value: "expand" },
-  { label: "🎓 学术专业化", value: "academic" },
-  { label: "☕ 口语平易化", value: "casual" },
-  { label: "🌐 翻译为地道英文", value: "translate" }
-];
-
-const aiCodeMenuData = [
-  { label: "📝 为代码添加精细注释", value: "code_comment" },
-  { label: "🐞 排查潜在 Bug 与并发安全", value: "code_bug" },
-  { label: "⚡ 性能与可读性优化", value: "code_optimize" },
-  { label: "🧪 自动生成单元测试", value: "code_test" },
-  { label: "🔄 跨语言代码转换", value: "code_convert" },
-  { label: "💡 深入解释核心逻辑", value: "code_explain" },
-  { label: "🗺️ 生成 Mermaid 架构流程图", value: "mermaid" }
-];
-
-function applyQuickPrompt(tag: string) {
-  aiCustomPrompt.value = tag;
-  runCustomSelectionPrompt();
-}
-
-function runCustomSelectionPrompt() {
-  const prompt = aiCustomPrompt.value.trim();
-  if (!prompt) return;
-  aiMenuVisible.value = false;
-  aiCustomPrompt.value = "";
-
-  const sel = captureSelection();
-  const text = sel?.text || ruleForm.value.postContent;
-
-  startAiStream(
-    {
-      task: "polish",
-      selection: sel?.text,
-      digest: ruleForm.value.postContent,
-      instruction: prompt
-    },
-    {
-      label: prompt.slice(0, 10),
-      applyType: sel?.text ? "replace-selection" : "insert-cursor",
-      selectionText: sel?.text,
-      selectionRange: sel ? { from: sel.from, to: sel.to } : undefined
-    }
-  );
-}
-
-function onAiMenuClick(item: any) {
-  aiMenuVisible.value = false;
-  const value = item.value;
-
-  if (value === "continue") {
-    runContinue();
-    return;
-  }
-  if (value === "outline") {
-    openOutlineDialog();
-    return;
-  }
-  if (value === "proofread") {
-    startAiStream(
-      {
-        task: "proofread",
-        digest: ruleForm.value.postContent
-      },
-      {
-        label: "全文校对",
-        onDone: fullText => {
-          proofreadItems.value = parseProofreadOutput(fullText);
-          refreshDecorations();
-          if (proofreadItems.value.length > 0) {
-            message(
-              `全文校对完成，发现 ${proofreadItems.value.length} 处待优化建议，已在正文中以波浪线高亮标出`,
-              { type: "info" }
-            );
-          } else {
-            message("全文校对完成，未发现明显语病或错别字！", { type: "success" });
-          }
-        }
-      }
-    );
-    return;
-  }
-
-  const sel = captureSelection();
-  const text = sel?.text || ruleForm.value.postContent;
-
-  startAiStream(
-    {
-      task: "polish",
-      selection: sel?.text,
-      digest: ruleForm.value.postContent,
-      mode: value
-    },
-    {
-      label: item.label,
-      applyType: sel?.text ? "replace-selection" : "insert-cursor",
-      selectionText: sel?.text,
-      selectionRange: sel ? { from: sel.from, to: sel.to } : undefined
-    }
-  );
-}
-
-let pendingCodeBlockInfo: ReturnType<typeof detectCodeBlock> = null;
-let pendingCodeSel: ReturnType<typeof captureSelection> = null;
-
-function onAiCodeMenuClick(item: any) {
-  aiMenuVisible.value = false;
-  const sel = captureSelection();
-  const view = editorRef.value?.getEditorView?.();
-  const doc = view?.state?.doc?.toString() || ruleForm.value.postContent;
-  const from = sel ? sel.from : 0;
-  const to = sel ? sel.to : doc.length;
-  const codeInfo = detectCodeBlock(doc, from, to);
-
-  if (item.value === "code_convert") {
-    pendingCodeBlockInfo = codeInfo;
-    pendingCodeSel = sel;
-    codeConvertVisible.value = true;
-    return;
-  }
-
-  const isBlock = !!codeInfo;
-  const code = codeInfo?.code || sel?.text || ruleForm.value.postContent;
-
-  startAiStream(
-    {
-      task: "polish",
-      mode: item.value,
-      selection: code,
-      digest: ruleForm.value.postContent
-    },
-    {
-      label: item.label,
-      applyType: "replace-selection",
-      selectionText: isBlock ? codeInfo.fullBlock : sel?.text,
-      selectionRange: isBlock
-        ? { from: codeInfo.from, to: codeInfo.to }
-        : sel
-        ? { from: sel.from, to: sel.to }
-        : undefined
-    }
-  );
-}
-
-function confirmCodeConvert() {
-  codeConvertVisible.value = false;
-  const sel = pendingCodeSel || captureSelection();
-  const view = editorRef.value?.getEditorView?.();
-  const doc = view?.state?.doc?.toString() || ruleForm.value.postContent;
-  const from = sel ? sel.from : 0;
-  const to = sel ? sel.to : doc.length;
-  const codeInfo = pendingCodeBlockInfo || detectCodeBlock(doc, from, to);
-  pendingCodeBlockInfo = null;
-  pendingCodeSel = null;
-
-  const isBlock = !!codeInfo;
-  const code = codeInfo?.code || sel?.text || ruleForm.value.postContent;
-
-  startAiStream(
-    {
-      task: "polish",
-      mode: "code_convert",
-      selection: code,
-      digest: ruleForm.value.postContent,
-      instruction: `将上述代码转换为 ${targetConvertLang.value} 语言实现`
-    },
-    {
-      label: `转为 ${targetConvertLang.value}`,
-      applyType: "replace-selection",
-      selectionText: isBlock ? codeInfo.fullBlock : sel?.text,
-      selectionRange: isBlock
-        ? { from: codeInfo.from, to: codeInfo.to }
-        : sel
-        ? { from: sel.from, to: sel.to }
-        : undefined
-    }
-  );
-}
-
-function openTplDialog() {
-  aiMenuVisible.value = false;
-  aiTplVisible.value = true;
-}
+// ==================== Toolbar AI 菜单（渲染在 AiToolbarMenu 组件里） ====================
+const {
+  aiMenuVisible,
+  aiCustomPrompt,
+  aiMenuData,
+  aiCodeMenuData,
+  applyQuickPrompt,
+  onAiMenuClick,
+  onAiCodeMenuClick,
+  confirmCodeConvert,
+  openTplDialog,
+  codeConvertVisible,
+  targetConvertLang
+} = useAiMenu({
+  editorRef,
+  ruleForm,
+  startAiStream,
+  runContinue,
+  openOutlineDialog,
+  onOpenTemplates: () => {
+    aiTplVisible.value = true;
+  },
+  proofreadItems,
+  refreshDecorations
+});
 
 function openOutlineDialog() {
   outlineDialogVisible.value = true;
@@ -2245,131 +1683,6 @@ onBeforeUnmount(() => {
     margin-left: auto;
     display: flex;
     gap: 6px;
-  }
-}
-
-.ai-toolbar-trigger {
-  font-weight: 600;
-  color: var(--el-color-primary);
-  cursor: pointer;
-}
-
-.ai-menu-overlay {
-  list-style: none;
-  padding: 6px 0;
-  margin: 0;
-  min-width: 240px;
-
-  li {
-    padding: 7px 14px;
-    font-size: 13px;
-    color: var(--el-text-color-primary);
-    cursor: pointer;
-    transition: background 0.15s ease;
-
-    &:hover:not(.disabled):not(.ai-menu-custom-box):not(.ai-menu-section-header):not(.ai-menu-models) {
-      background: var(--el-fill-color-light);
-      color: var(--el-color-primary);
-    }
-
-    &.disabled {
-      color: var(--el-text-color-disabled);
-      cursor: not-allowed;
-    }
-  }
-
-  .ai-menu-custom-box {
-    padding: 8px 12px 10px;
-    cursor: default;
-
-    .ai-custom-prompt-wrap {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-
-      .ai-send-icon {
-        cursor: pointer;
-        color: var(--el-text-color-placeholder);
-        &.active {
-          color: var(--el-color-primary);
-        }
-      }
-
-      .ai-quick-tags {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-
-        .ai-quick-tag {
-          font-size: 10px;
-          padding: 1px 6px;
-          border-radius: 3px;
-          background: var(--el-fill-color);
-          color: var(--el-text-color-secondary);
-          cursor: pointer;
-
-          &:hover {
-            background: var(--el-color-primary-light-9);
-            color: var(--el-color-primary);
-          }
-        }
-      }
-    }
-  }
-
-  .ai-menu-divider {
-    height: 1px;
-    padding: 0;
-    margin: 4px 0;
-    background: var(--el-border-color-extra-light);
-  }
-
-  .ai-menu-section-header {
-    padding: 4px 14px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--el-text-color-placeholder);
-    cursor: default;
-  }
-
-  .ai-menu-models {
-    padding: 6px 14px;
-    cursor: default;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-
-    .ai-model-chips {
-      display: flex;
-      gap: 4px;
-
-      .ai-model-chip {
-        font-size: 10px;
-        padding: 1px 6px;
-        border-radius: 3px;
-        background: var(--el-fill-color);
-        color: var(--el-text-color-secondary);
-        cursor: pointer;
-
-        &.active {
-          background: var(--el-color-primary-light-8);
-          color: var(--el-color-primary);
-          font-weight: 600;
-        }
-      }
-    }
-  }
-
-  .ai-menu-action {
-    font-size: 12px;
-    color: var(--el-color-primary);
-  }
-
-  .ai-menu-quota {
-    font-size: 11px;
-    color: var(--el-text-color-placeholder);
-    padding: 4px 14px;
-    cursor: default;
   }
 }
 
