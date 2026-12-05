@@ -2,6 +2,7 @@ import { http } from "@/utils/http";
 import { getToken, formatToken } from "@/utils/auth";
 import { createAIStreamDispatcher, readSSE } from "@/utils/sse";
 import type { AIStreamHandlers } from "@/utils/sse";
+import { apiOrigin } from "@/utils/apiOrigin";
 
 export type { AIStreamHandlers };
 
@@ -72,12 +73,7 @@ export const getAIStatus = () => {
   return http.request<Result>("get", "/api/v1/ai/status");
 };
 
-const resolveBaseURL = () => {
-  const base =
-    (import.meta.env.VITE_BASE_URL as string) ||
-    (typeof window !== "undefined" ? window.location.origin : "");
-  return base.replace(/\/$/, "");
-};
+const resolveBaseURL = () => apiOrigin();
 
 /**
  * 取可用 accessToken：过期时先经 /api/refreshToken 无感续期（与 axios

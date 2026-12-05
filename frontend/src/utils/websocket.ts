@@ -1,5 +1,6 @@
 import { ref, onMounted, onUnmounted } from "vue";
 import { getToken } from "@/utils/auth";
+import { apiOrigin } from "@/utils/apiOrigin";
 
 type MessageHandler = (data: any) => void;
 
@@ -19,9 +20,8 @@ class WebSocketClient {
   private isManualClose = false;
 
   constructor() {
-    const baseUrl = import.meta.env.VITE_BASE_URL || "";
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsHost = baseUrl.replace(/^https?:/, wsProtocol);
+    const wsHost = apiOrigin().replace(/^https?:/, wsProtocol);
     this.url = `${wsHost}/ws`;
   }
 

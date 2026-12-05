@@ -161,6 +161,7 @@ import {
 import { getRandomCover } from "@/api/post";
 import { getToken } from "@/utils/auth";
 import { message } from "@/utils/message";
+import { apiOrigin } from "@/utils/apiOrigin";
 
 const props = defineProps<{
   modelValue: string;
@@ -171,7 +172,7 @@ const emit = defineEmits<{
   (e: "open-tech-cover"): void;
 }>();
 
-const uploadAction = import.meta.env.VITE_BASE_URL + "/api/v1/upload/images";
+const uploadAction = apiOrigin() + "/api/v1/upload/images";
 // el-upload 直传不经过 http 工具封装，需要手动携带鉴权头
 const uploadHeaders = computed(() => {
   const { accessToken } = getToken();
