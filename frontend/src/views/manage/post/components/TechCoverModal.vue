@@ -160,6 +160,7 @@ import {
 } from "@/utils/techCover";
 import { upload } from "@/api/common";
 import { message } from "@/utils/message";
+import { sanitizeFilename } from "@/utils/frontMatter";
 
 const props = defineProps<{
   visible: boolean;
@@ -274,7 +275,7 @@ const downloadImage = () => {
   if (!canvasRef.value) return;
   downloadCanvas(
     canvasRef.value,
-    `cover_${(coverTitle.value || "tech").slice(0, 15)}_${Date.now()}.png`
+    `cover_${sanitizeFilename(coverTitle.value || "tech", 15)}_${Date.now()}.png`
   );
   message("封面已开始下载", { type: "success" });
 };
@@ -296,16 +297,16 @@ const applyToPost = async () => {
       message("极客技术封面已成功上传并设为文章封面！", { type: "success" });
       emit("update:visible", false);
     } else {
-      const dataUrl = canvasRef.value.toDataURL("image/png");
-      emit("applied", dataUrl);
-      message("已使用本地数据设为文章封面", { type: "success" });
-      emit("update:visible", false);
+      // 上传失败不再把 base64 数据当封面：几百 KB 到几 MB 的字符串会原样存进
+      // 数据库（后端现在也会拒绝）。保留弹窗，作者可以重试或下载到本地再上传
+      message(res?.message || "封面上传失败，可重试或先下载到本地", {
+        type: "error"
+      });
     }
-  } catch {
-    const dataUrl = canvasRef.value.toDataURL("image/png");
-    emit("applied", dataUrl);
-    message("已设为文章封面", { type: "success" });
-    emit("update:visible", false);
+  } catch (e: any) {
+    message(e?.message || "封面上传失败，可重试或先下载到本地", {
+      type: "error"
+    });
   } finally {
     applying.value = false;
   }

@@ -744,6 +744,7 @@ import { resolveApplyRange, type DocRange } from "@/utils/textRange";
 
 // Hooks
 import { useDraftHistory, type DraftRevision } from "./hooks/useDraftHistory";
+import { useMdIO } from "./hooks/useMdIO";
 import { useAiStreaming } from "./hooks/useAiStreaming";
 import { useProofreadHighlight, proofreadStateField } from "./hooks/useProofreadHighlight";
 
@@ -832,9 +833,6 @@ const publishedPostTitle = ref("");
 const codeConvertVisible = ref(false);
 const targetConvertLang = ref("TypeScript");
 const showOutlineInspiration = ref(true);
-
-// 导入导出 Markdown
-const mdFileInputRef = ref<HTMLInputElement | null>(null);
 
 // ==================== Hooks 集成 ====================
 // 1. 草稿时光机
@@ -1757,74 +1755,17 @@ const handleEscKey = () => {
   }
 };
 
-// 导入导出 Markdown
-const triggerImportMd = () => {
-  mdFileInputRef.value?.click();
-};
-
-const handleImportMdFile = (event: Event) => {
-  const target = event.target as HTMLInputElement;
-  const file = target.files?.[0];
-  if (!file) return;
-  if (blockedByInlineStream()) {
-    target.value = "";
-    return;
-  }
-
-  const reader = new FileReader();
-  reader.onload = e => {
-    const raw = (e.target?.result as string) || "";
-    let body = raw;
-
-    // 解析 FrontMatter
-    const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
-    if (fmMatch) {
-      body = fmMatch[2].trimStart();
-      const yaml = fmMatch[1];
-      const titleMatch = yaml.match(/(?:^|\n)title:\s*["']?([^\n"']+)["']?/);
-      if (titleMatch && !ruleForm.value.title) {
-        ruleForm.value.title = titleMatch[1].trim();
-      }
-      const summaryMatch = yaml.match(/(?:^|\n)description:\s*["']?([^\n"']+)["']?/);
-      if (summaryMatch && !ruleForm.value.summary) {
-        ruleForm.value.summary = summaryMatch[1].trim();
-      }
-    }
-
-    ruleForm.value.postContent = body;
-    message("Markdown 内容已成功导入", { type: "success" });
-  };
-  reader.readAsText(file, "UTF-8");
-  target.value = "";
-};
-
-const handleExportMd = () => {
-  const f = ruleForm.value;
-  const tagListStr = (f.tags || []).map((t: string) => `  - "${t}"`).join("\n");
-  const frontMatter = [
-    "---",
-    `title: "${(f.title || "未命名博文").replace(/"/g, '\\"')}"`,
-    f.summary ? `description: "${f.summary.replace(/"/g, '\\"')}"` : "",
-    f.tags && f.tags.length ? `tags:\n${tagListStr}` : "",
-    `date: "${new Date().toISOString()}"`,
-    "---",
-    "",
-    ""
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const blob = new Blob([frontMatter + (f.postContent || "")], {
-    type: "text/markdown;charset=utf-8"
+// 导入导出 .md：元数据走 Front Matter，与导出互为往返
+const { mdFileInputRef, triggerImportMd, handleImportMdFile, handleExportMd } =
+  useMdIO({
+    ruleForm,
+    categoryName: id =>
+      categories.value.find(c => c.categoryId === id)?.categoryName || "",
+    findCategoryId: name =>
+      categories.value.find(c => c.categoryName === name)?.categoryId,
+    publishTime: () => loadedPubTime.value || Math.floor(Date.now() / 1000),
+    canWrite: () => !blockedByInlineStream()
   });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${(f.title || "post").slice(0, 30)}.md`;
-  a.click();
-  URL.revokeObjectURL(url);
-  message("Markdown 文件已开始下载", { type: "success" });
-};
 
 // 表单校验规则
 const rules = reactive<FormRules>({

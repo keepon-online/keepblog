@@ -172,7 +172,12 @@ export function usePost() {
 
   function onPublishChange({ row }) {
     const targetStatus = row.published;
+    const previousStatus = targetStatus === 1 ? 0 : 1;
     const actionText = targetStatus === 1 ? "公开发布" : "设为草稿";
+    // 接口失败时开关要拨回去，否则界面状态与实际发布状态不一致
+    const revert = () => {
+      row.published = previousStatus;
+    };
     ElMessageBox.confirm(
       `确认要将文章【<strong style='color:var(--el-color-primary)'>${row.title}</strong>】${actionText}吗?`,
       "状态变更提示",
@@ -184,26 +189,35 @@ export function usePost() {
         draggable: true
       }
     )
-      .then(() => {
-        updatePostPublish({
-          postId: row.postId,
-          published: targetStatus
-        }).then(r => {
+      .then(async () => {
+        try {
+          const r = await updatePostPublish({
+            postId: row.postId,
+            published: targetStatus
+          });
           if (r.code === 200) {
             message(`已成功${actionText}`, { type: "success" });
           } else {
             message(r.message, { type: "error" });
+            revert();
           }
-        });
+        } catch (e: any) {
+          message(e?.message || `${actionText}失败`, { type: "error" });
+          revert();
+        }
       })
       .catch(() => {
-        row.published = targetStatus === 1 ? 0 : 1;
+        revert();
       });
   }
 
   function onTopChange({ row }) {
     const targetTop = row.top;
+    const previousTop = targetTop === 1 ? 0 : 1;
     const actionText = targetTop === 1 ? "置顶" : "取消置顶";
+    const revert = () => {
+      row.top = previousTop;
+    };
     ElMessageBox.confirm(
       `确认要将文章【<strong style='color:var(--el-color-primary)'>${row.title}</strong>】${actionText}吗?`,
       "置顶调整提示",
@@ -215,20 +229,25 @@ export function usePost() {
         draggable: true
       }
     )
-      .then(() => {
-        updatePostTop({
-          postId: row.postId,
-          top: targetTop
-        }).then(r => {
+      .then(async () => {
+        try {
+          const r = await updatePostTop({
+            postId: row.postId,
+            top: targetTop
+          });
           if (r.code === 200) {
             message(`已成功${actionText}`, { type: "success" });
           } else {
             message(r.message, { type: "error" });
+            revert();
           }
-        });
+        } catch (e: any) {
+          message(e?.message || `${actionText}失败`, { type: "error" });
+          revert();
+        }
       })
       .catch(() => {
-        row.top = targetTop === 1 ? 0 : 1;
+        revert();
       });
   }
 
@@ -246,24 +265,81 @@ export function usePost() {
 
   async function handleUpdateCoverImage(row) {
     const id = row.postSlug || row.postId;
-    if (id) {
-      await updateCover(String(id));
+    if (!id) return;
+    const res = await updateCover(String(id));
+    if (res.code === 200) {
+      message("封面已更换", { type: "success" });
       await onSearch();
+    } else {
+      message(res.message || "更换封面失败", { type: "error" });
     }
   }
 
   async function handleUpdateAllCoverImage() {
-    await updateAllCover();
-    await onSearch();
+    // 全量换封面会覆盖所有已发布文章的现有封面，先确认
+    try {
+      await ElMessageBox.confirm(
+        "将把全部已发布文章的封面换成随机图片，已手动设置的封面也会被覆盖，是否继续？",
+        "全量刷新封面",
+        { type: "warning", confirmButtonText: "全部更换", cancelButtonText: "取消" }
+      );
+    } catch {
+      return;
+    }
+    const res = await updateAllCover();
+    if (res.code === 200) {
+      message("已全量刷新封面", { type: "success" });
+      await onSearch();
+    } else {
+      message(res.message || "全量刷新封面失败", { type: "error" });
+    }
   }
 
   async function handleDelete(row) {
     const id = row.postSlug || row.postId;
-    if (id) {
-      await deletePost(String(id));
+    if (!id) return;
+    const res = await deletePost(String(id));
+    if (res.code === 200) {
       message("删除成功", { type: "success" });
       await onSearch();
+    } else {
+      message(res.message || "删除失败", { type: "error" });
     }
+  }
+
+  // 逐条执行批量操作：单条失败不中断后续，返回失败文章的标题
+  async function runBatch(
+    rows: any[],
+    action: (row: any) => Promise<{ code: number; message?: string } | undefined>
+  ) {
+    const failed: string[] = [];
+    for (const row of rows) {
+      try {
+        const res = await action(row);
+        if (res?.code !== 200) failed.push(row.title || String(row.postId));
+      } catch {
+        failed.push(row.title || String(row.postId));
+      }
+    }
+    return failed;
+  }
+
+  function reportBatch(actionText: string, total: number, failed: string[]) {
+    if (failed.length === 0) {
+      message(`已成功批量${actionText} ${total} 篇`, { type: "success" });
+      return;
+    }
+    const succeeded = total - failed.length;
+    if (succeeded === 0) {
+      message(`批量${actionText}全部失败（${total} 篇）`, { type: "error" });
+      return;
+    }
+    const preview =
+      failed.length > 3 ? `${failed.slice(0, 3).join("、")} 等` : failed.join("、");
+    message(
+      `批量${actionText}完成：成功 ${succeeded} 篇，失败 ${failed.length} 篇（${preview}）`,
+      { type: "warning" }
+    );
   }
 
   // 批量设为发布 / 草稿
@@ -276,14 +352,17 @@ export function usePost() {
         "批量操作确认",
         { type: "warning" }
       );
-      batchLoading.value = true;
-      for (const item of selectedRows.value) {
-        await updatePostPublish({ postId: item.postId, published: status });
-      }
-      message(`已成功批量${text}`, { type: "success" });
-      await onSearch();
     } catch {
-      // cancel
+      return;
+    }
+    batchLoading.value = true;
+    try {
+      const rows = [...selectedRows.value];
+      const failed = await runBatch(rows, item =>
+        updatePostPublish({ postId: item.postId, published: status })
+      );
+      reportBatch(text, rows.length, failed);
+      await onSearch();
     } finally {
       batchLoading.value = false;
     }
@@ -302,15 +381,18 @@ export function usePost() {
           cancelButtonText: "取消"
         }
       );
-      batchLoading.value = true;
-      for (const item of selectedRows.value) {
-        const id = item.postSlug || item.postId;
-        if (id) await deletePost(String(id));
-      }
-      message("批量删除完成", { type: "success" });
-      await onSearch();
     } catch {
-      // cancel
+      return;
+    }
+    batchLoading.value = true;
+    try {
+      const rows = [...selectedRows.value];
+      const failed = await runBatch(rows, async item => {
+        const id = item.postSlug || item.postId;
+        return id ? deletePost(String(id)) : undefined;
+      });
+      reportBatch("删除", rows.length, failed);
+      await onSearch();
     } finally {
       batchLoading.value = false;
     }

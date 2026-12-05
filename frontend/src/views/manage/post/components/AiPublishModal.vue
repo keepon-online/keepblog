@@ -247,6 +247,7 @@ import {
   CircleCloseFilled
 } from "@element-plus/icons-vue";
 import { streamAIEdit } from "@/api/ai";
+import { message } from "@/utils/message";
 
 const props = defineProps<{
   visible: boolean;
@@ -344,8 +345,9 @@ const regenTitle = () => {
           chosenTitle.value = candidates[0];
         }
       },
-      onError: () => {
+      onError: err => {
         copilotTitleLoading.value = false;
+        message(err || "标题提炼失败", { type: "error" });
       }
     }
   );
@@ -365,8 +367,9 @@ const regenSummary = () => {
           summaryText.value = acc.trim();
         }
       },
-      onError: () => {
+      onError: err => {
         copilotSummaryLoading.value = false;
+        message(err || "摘要提炼失败", { type: "error" });
       }
     }
   );
@@ -418,8 +421,9 @@ const regenTags = () => {
         matchedTags.value = matched;
         newTags.value = created;
       },
-      onError: () => {
+      onError: err => {
         copilotTagsLoading.value = false;
+        message(err || "标签建议生成失败", { type: "error" });
       }
     }
   );
