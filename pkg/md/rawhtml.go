@@ -3,6 +3,7 @@ package md
 import (
 	"bytes"
 	"regexp"
+	"strings"
 
 	"github.com/yuin/goldmark/ast"
 	gast "github.com/yuin/goldmark/ast"
@@ -19,9 +20,18 @@ import (
 // 属性的少数标签，其余维持丢弃——没有属性就没有事件处理器与外部资源，攻击面很小。
 // 白名单之外只要出现一个未闭合的 "<"（例如没有 ">" 的 <script）也整体丢弃，
 // 防止浏览器把残缺的标签补全成可执行内容。
-// 编辑器预览应用同一份白名单（utils/editorMarkdown.ts），两边保持一致。
+//
+// 放行的标签还要求成对：br 是空元素，单独成立；其余标签的开始与闭合要在全文范围内
+// 配对且正确嵌套。不成对的不放行——否则一个漏写闭合的 <details> 会把其后的正文
+// 整个收进默认折叠的块里，读者看不到。
+// 编辑器预览应用同一份规则（utils/editorMarkdown.ts），两边保持一致，正则写法由
+// TestRawTagAllowedInSyncWithEditor 钉住。
 
-var rawTagAllowed = regexp.MustCompile(`^<\s*/?\s*(?i:br|kbd|sub|sup|mark|details|summary)(?:\s*/\s*)?>$`)
+// rawTagAllowedPattern 是白名单标签的完整写法，与 editorMarkdown.ts 的
+// RAW_TAG_ALLOWED 是同一个正则。子匹配 1 为闭合标签的 "/"。
+const rawTagAllowedPattern = `^<\s*(/?)\s*(?i:br|kbd|sub|sup|mark|details|summary)\s*(?:/\s*)?>$`
+
+var rawTagAllowed = regexp.MustCompile(rawTagAllowedPattern)
 
 var kindRawHTMLInline = ast.NewNodeKind("RawHTMLInline")
 var kindRawHTMLBlock = ast.NewNodeKind("RawHTMLBlock")
@@ -66,11 +76,7 @@ type rawHTMLAllowEnhancer struct{}
 
 func (rawHTMLAllowEnhancer) Transform(node *gast.Document, reader text.Reader, _ parser.Context) {
 	source := reader.Source()
-	type replacement struct {
-		old ast.Node
-		new ast.Node
-	}
-	var reps []replacement
+	var cands []rawHTMLCandidate
 
 	_ = gast.Walk(node, func(n gast.Node, entering bool) (gast.WalkStatus, error) {
 		if !entering {
@@ -78,48 +84,156 @@ func (rawHTMLAllowEnhancer) Transform(node *gast.Document, reader text.Reader, _
 		}
 		switch x := n.(type) {
 		case *gast.RawHTML:
-			raw := x.Text(source)
-			if rawTagAllowed.Match(raw) {
-				reps = append(reps, replacement{n, &rawHTMLInlineNode{text: append([]byte(nil), raw...)}})
+			if tags := allowedTags(x.Text(source)); tags != nil {
+				cands = append(cands, rawHTMLCandidate{node: n, text: bytes.Clone(x.Text(source)), tags: tags})
 			}
 		case *gast.HTMLBlock:
 			raw := x.Lines().Value(source)
 			if x.HasClosure() {
 				raw = append(raw, x.ClosureLine.Value(source)...)
 			}
-			if allTagsAllowed(raw) {
-				reps = append(reps, replacement{n, &rawHTMLBlockNode{text: append([]byte(nil), raw...)}})
+			if tags := allowedTags(raw); tags != nil {
+				cands = append(cands, rawHTMLCandidate{node: n, text: raw, tags: tags})
 			}
 		}
 		return gast.WalkContinue, nil
 	})
 
-	// 遍历过程中改树会让 Walk 走丢，收集完再统一替换
-	for _, r := range reps {
-		parent := r.old.Parent()
-		parent.ReplaceChild(parent, r.old, r.new)
+	markUnbalanced(cands)
+
+	// 遍历过程中改树会让 Walk 走丢，收集完再统一替换。
+	// 不成对的标签按白名单外的标签处理：行内的整个不输出，HTML 块只去掉它、其余照常输出
+	for _, c := range cands {
+		switch c.node.(type) {
+		case *gast.RawHTML:
+			if c.tags[0].keep {
+				replaceNode(c.node, &rawHTMLInlineNode{text: c.text})
+			}
+		case *gast.HTMLBlock:
+			if text := withoutUnbalanced(c); len(bytes.TrimSpace(text)) > 0 {
+				replaceNode(c.node, &rawHTMLBlockNode{text: text})
+			}
+		}
 	}
 }
 
-// allTagsAllowed 报告 raw 里每一个 "<" 开头的片段是否都是白名单内的完整标签。
+// rawHTMLCandidate 通过白名单的节点：行内是单个标签，HTML 块是其中全部的标签。
+// Walk 是先序深度优先，收集顺序即标签在全文中的出现顺序。
+type rawHTMLCandidate struct {
+	node ast.Node
+	text []byte
+	tags []htmlTag
+}
+
+// htmlTag 白名单内的一个标签在所在节点文本中的位置与种类。
+type htmlTag struct {
+	start, end int    // 在所属节点文本中的起止，含两端
+	name       string // 小写标签名
+	closing    bool   // 是否闭合标签
+	keep       bool   // 成对检查后是否放行
+}
+
+// allTagsAllowed 报告 raw 里每一个 "<" 开头的片段是否都是白名单内的完整标签
+// （且至少有一个）。
 func allTagsAllowed(raw []byte) bool {
-	sawTag := false
-	for len(raw) > 0 {
-		start := bytes.IndexByte(raw, '<')
+	return len(allowedTags(raw)) > 0
+}
+
+// allowedTags 按出现顺序返回 raw 里各个标签；没有标签，或有任何一个不是白名单内的
+// 完整标签时返回 nil。
+func allowedTags(raw []byte) []htmlTag {
+	var tags []htmlTag
+	for offset := 0; offset < len(raw); {
+		rest := raw[offset:]
+		start := bytes.IndexByte(rest, '<')
 		if start < 0 {
-			return sawTag
+			break
 		}
-		end := bytes.IndexByte(raw[start:], '>')
+		end := bytes.IndexByte(rest[start:], '>')
 		if end < 0 {
-			return false
+			return nil
 		}
-		if !rawTagAllowed.Match(raw[start : start+end+1]) {
-			return false
+		// 大小写不敏感按 Unicode 折叠匹配，ſ 会被当成 s：带非 ASCII 字符的不是白名单标签。
+		// 预览侧同样拒掉（editorMarkdown.ts 的 OUTSIDE_GO_SYNTAX_RE）
+		tag := rest[start : start+end+1]
+		if !isASCII(tag) {
+			return nil
 		}
-		sawTag = true
-		raw = raw[start+end+1:]
+		m := rawTagAllowed.FindSubmatch(tag)
+		if m == nil {
+			return nil
+		}
+		// 去掉两端尖括号后的标签体，如 "/kbd"、"br /"
+		body := rest[start+1 : start+end]
+		tags = append(tags, htmlTag{
+			start:   offset + start,
+			end:     offset + start + end + 1,
+			name:    strings.ToLower(string(bytes.Trim(body, " \t\r\n/"))),
+			closing: len(m[1]) > 0,
+		})
+		offset += start + end + 1
 	}
-	return sawTag
+	return tags
+}
+
+// isASCII 报告 b 是否只含 ASCII 字符。
+func isASCII(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// markUnbalanced 给各候选节点里的标签标注是否放行：br 单独成立；其余标签的开始
+// 压栈，闭合标签要与栈顶同名才放行并出栈；全文结束后还留在栈里的开始标签不放行。
+func markUnbalanced(cands []rawHTMLCandidate) {
+	type openTag struct{ cand, idx int }
+	var stack []openTag
+	for ci := range cands {
+		for ti := range cands[ci].tags {
+			tag := &cands[ci].tags[ti]
+			switch {
+			case tag.name == "br":
+				tag.keep = true
+			case !tag.closing:
+				tag.keep = true
+				stack = append(stack, openTag{cand: ci, idx: ti})
+			default:
+				if len(stack) == 0 {
+					break
+				}
+				top := stack[len(stack)-1]
+				tag.keep = cands[top.cand].tags[top.idx].name == tag.name
+				if tag.keep {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+	}
+	for _, open := range stack {
+		cands[open.cand].tags[open.idx].keep = false
+	}
+}
+
+// withoutUnbalanced 返回 HTML 块去掉不放行的标签后的内容，其余文字原样保留。
+func withoutUnbalanced(c rawHTMLCandidate) []byte {
+	out := make([]byte, 0, len(c.text))
+	last := 0
+	for _, tag := range c.tags {
+		out = append(out, c.text[last:tag.start]...)
+		if tag.keep {
+			out = append(out, c.text[tag.start:tag.end]...)
+		}
+		last = tag.end
+	}
+	return append(out, c.text[last:]...)
+}
+
+func replaceNode(old, new ast.Node) {
+	parent := old.Parent()
+	parent.ReplaceChild(parent, old, new)
 }
 
 type rawHTMLRenderer struct{}
