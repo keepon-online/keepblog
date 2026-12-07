@@ -53,10 +53,39 @@ func TestMathBlock(t *testing.T) {
 			`<div class="katex-display-math" data-tex="\int_0^1 x\,dx"><code>\int_0^1 x\,dx</code></div>`},
 		{"闭合符前有内容", "$$\na + b\n= c$$\n",
 			"<div class=\"katex-display-math\" data-tex=\"a + b\n= c\"><code>a + b\n= c</code></div>"},
-		{"未闭合到文末", "$$\nabc\n", `<div class="katex-display-math" data-tex="abc"><code>abc</code></div>`},
 		{"前后段落不受影响", "前文\n\n$$\nx\n$$\n\n后文\n",
 			"<p>前文</p>\n" + `<div class="katex-display-math" data-tex="x"><code>x</code></div>` + "\n<p>后文</p>"},
 		{"定界符后有内容且未闭合时是普通段落", "$$x\n正文\n", "<p>$$x<br>\n正文</p>"},
+		// 没等到闭合符的不算公式块：漏写一个闭合符不能把后面的正文都收进公式里
+		{"未闭合时回落成段落", "$$\nabc\n", "<p>$$<br>\nabc</p>"},
+		{"未闭合时其后的块结构保持原样", "前文\n\n$$\nabc\n\n## 标题\n\n- 列表项\n",
+			"<p>前文</p>\n<p>$$<br>\nabc</p>\n<h2 id=\"heading\">标题</h2>\n<ul>\n<li>列表项</li>\n</ul>"},
+		{"引用块里未闭合时回落成段落", "> $$\n> x\n\n后文 $$\n",
+			"<blockquote>\n<p>$$<br>\nx</p>\n</blockquote>\n<p>后文 $$</p>"},
+		{"列表里未闭合时回落成段落", "- $$\n  x\n\n后文 $$\n",
+			"<ul>\n<li>$$<br>\nx</li>\n</ul>\n<p>后文 $$</p>"},
+		{"未闭合的引用块里已有的公式不受影响", "$$\nabc\n$$\n\n$$\ndef\n",
+			`<div class="katex-display-math" data-tex="abc"><code>abc</code></div>` + "\n<p>$$<br>\ndef</p>"},
+		// 同一行写了几段行内公式时按段落解析，文字不能被埋进公式里
+		{"一行多段行内公式不当公式块", "$$a$$ 文字 $$b$$",
+			`<p><span class="katex-math" data-tex="a">a</span> 文字 <span class="katex-math" data-tex="b">b</span></p>`},
+		{"一行多段行内公式（\\[ 定界）不当公式块", `\[a\] 文字 \[b\]`,
+			`<p><span class="katex-math" data-tex="a">a</span> 文字 <span class="katex-math" data-tex="b">b</span></p>`},
+		{"一行多段行内公式之间没有文字", "$$a$$b$$",
+			`<p><span class="katex-math" data-tex="a">a</span>b$$</p>`},
+		{"定界符背靠背的空公式块", "$$$$\n",
+			`<div class="katex-display-math" data-tex=""><code></code></div>`},
+		{"定界符之间只有空白的空公式块", "$$ $$\n",
+			`<div class="katex-display-math" data-tex=""><code></code></div>`},
+		// 紧跟在段落后面的 $$ 行回落成该段的懒惰续行，与普通文字的行为一致
+		{"CRLF 换行下未闭合时回落成段落", "a\r\n$$\r\nb\r\n\r\nc\r\n",
+			"<p>a<br>\n$$<br>\nb</p>\n<p>c</p>"},
+		{"引用块里未闭合（CRLF）", "> $$\r\n> x\r\n\r\n> 后文 $$\r\n",
+			"<blockquote>\n<p>$$<br>\nx</p>\n</blockquote>\n<blockquote>\n<p>后文 $$</p>\n</blockquote>"},
+		{"回落成段落后行内公式照常解析", "> $$\n> x $$ y\n\n后文\n",
+			"<blockquote>\n<p><span class=\"katex-math\" data-tex=\"\nx \">\nx </span> y</p>\n</blockquote>\n<p>后文</p>"},
+		{"回落段落裁掉行首空白与容器末尾的空行", "- $$\n\tx\n\t\n\n后文 $$\n",
+			"<ul>\n<li>$$<br>\nx</li>\n</ul>\n<p>后文 $$</p>"},
 	}
 	for _, tc := range cases {
 		if got := trimNL(ToHTML([]byte(tc.in))); got != tc.want {
@@ -76,6 +105,8 @@ func TestRenderContentFlags(t *testing.T) {
 		{"纯文本", "普通段落", false, false},
 		{"行内公式", "有 $x$ 公式", true, false},
 		{"块级公式", "$$\nx\n$$\n", true, false},
+		{"未闭合的公式不当公式", "$$\nabc\n", false, false},
+		{"一行多段行内公式", "$$a$$ 文字 $$b$$", true, false},
 		{"mermaid 图表", "```mermaid\nflowchart TD\n  A --> B\n```\n", false, true},
 		{"语言名不区分大小写", "```Mermaid\nflowchart TD\n```\n", false, true},
 		{"普通代码块", "```go\nfmt.Println()\n```\n", false, false},
@@ -99,5 +130,21 @@ func TestMathNotCountedAsText(t *testing.T) {
 	}
 	if got := Excerpt([]byte("正文 $abc def$ 结束"), 50); strings.Contains(got, "abc") || !strings.Contains(got, "结束") {
 		t.Errorf("Excerpt = %q, want 不含公式源码", got)
+	}
+}
+
+// 公式块没成立时，其中的文字照常计入字数与摘要——此前这些行被吞成公式，字数记 0。
+func TestMathFallbackKeepsText(t *testing.T) {
+	cases := []struct{ name, in, text string }{
+		{"一行多段行内公式", "$$a$$ 文字 $$b$$", "文字"},
+		{"未闭合的公式块", "$$\nabc\n后面还有正文", "abc后面还有正文"},
+	}
+	for _, tc := range cases {
+		if got, want := CountWords([]byte(tc.in)), CountWords([]byte(tc.text)); got != want {
+			t.Errorf("%s: CountWords = %d, want %d", tc.name, got, want)
+		}
+		if got := Excerpt([]byte(tc.in), 50); !strings.Contains(got, tc.text) {
+			t.Errorf("%s: Excerpt = %q, want 含 %q", tc.name, got, tc.text)
+		}
 	}
 }

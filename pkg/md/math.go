@@ -49,6 +49,10 @@ type mathBlockNode struct {
 	tex     []byte
 	close   string
 	multiLn bool
+	// opener 是首行从定界符到行尾的原始内容；closed 表示等到了闭合定界符。
+	// 多行写法没等到闭合符时整块还原成段落，要用到这两者。
+	opener text.Segment
+	closed bool
 }
 
 func (n *mathBlockNode) Kind() ast.NodeKind {
@@ -178,6 +182,10 @@ func validInlineMath(line []byte, end int, close string, strict bool) bool {
 
 // mathBlockParser 解析独占段落的 $$ 与 \[：定界符后的内容为空时进入多行模式，
 // 直到以闭合符结尾的行为止；同一行就闭合的按单行公式块处理。
+//
+// 没等到闭合符的不算公式块。编辑器预览对未闭合的 $$ 同样回落成普通段落；此前这里
+// 一路收集到文末，漏写一个闭合符，其后的标题、列表、正文就全被收进一个报错的
+// 公式里，字数与摘要也一并读不到。
 type mathBlockParser struct{}
 
 func (b *mathBlockParser) Trigger() []byte {
@@ -197,7 +205,7 @@ func (b *mathBlockParser) Open(parent ast.Node, reader text.Reader, pc parser.Co
 	if pos < 0 {
 		return nil, parser.NoChildren
 	}
-	line, _ := reader.PeekLine()
+	line, segment := reader.PeekLine()
 	var close string
 	switch {
 	case bytes.HasPrefix(line[pos:], []byte("$$")):
@@ -208,20 +216,54 @@ func (b *mathBlockParser) Open(parent ast.Node, reader text.Reader, pc parser.Co
 		return nil, parser.NoChildren
 	}
 
+	// 首行从定界符到行尾的原始内容（含行尾换行符），还原成段落时作为段首
+	node := &mathBlockNode{close: close, opener: segment.WithStart(segment.Start + pos)}
+
 	rest := bytes.TrimRight(line[pos+2:], " \t\r\n")
-	node := &mathBlockNode{close: close}
 	switch {
 	case len(rest) == 0:
+		// 往后找得到以闭合符结尾的行才开块。在这里就放弃的话，后面的内容照常
+		// 解析，标题、列表的结构都还在
+		if !hasClosingLine(reader.Source(), segment.Stop, close) {
+			return nil, parser.NoChildren
+		}
 		node.multiLn = true
 	case bytes.Equal(rest, []byte(close)):
 		// 定界符背靠背：空公式块
-	case bytes.HasSuffix(rest, []byte(close)):
+		node.closed = true
+	case bytes.HasSuffix(rest, []byte(close)) && indexUnescaped(rest[:len(rest)-len(close)], close) < 0:
+		// 同一行闭合的单行公式块。两个定界符之间不能再出现闭合符：出现了说明这一行
+		// 写的是几段行内公式（"$$a$$ 文字 $$b$$"），整行吞成一个公式会把文字埋进
+		// 报错的公式里、字数也统计不到，按段落逐段解析。
+		// 编辑器预览在这种情况下仍按单行公式处理，是两侧已知的一处差异
 		node.tex = bytes.TrimRight(rest[:len(rest)-len(close)], " \t")
+		node.closed = true
 	default:
 		// 定界符后面有内容且没在同一行闭合：不是公式块，交给段落
 		return nil, parser.NoChildren
 	}
 	return node, parser.NoChildren
+}
+
+// hasClosingLine 判断 source 自 from（当前行末尾）起有没有以闭合符结尾的行。
+// 判定与 Continue 收行时的条件一致。
+func hasClosingLine(source []byte, from int, close string) bool {
+	if from < len(source) && source[from] == '\n' {
+		from++
+	}
+	for from < len(source) {
+		nl := bytes.IndexByte(source[from:], '\n')
+		var line []byte
+		if nl < 0 {
+			line, from = source[from:], len(source)
+		} else {
+			line, from = source[from:from+nl], from+nl+1
+		}
+		if bytes.HasSuffix(bytes.TrimRight(line, " \t\r\n"), []byte(close)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *mathBlockParser) Continue(node ast.Node, reader text.Reader, pc parser.Context) parser.State {
@@ -234,6 +276,7 @@ func (b *mathBlockParser) Continue(node ast.Node, reader text.Reader, pc parser.
 	line, segment := reader.PeekLine()
 	trimmed := bytes.TrimRight(line, " \t\r\n")
 	if bytes.HasSuffix(trimmed, []byte(n.close)) {
+		n.closed = true
 		content := bytes.TrimRight(trimmed[:len(trimmed)-len(n.close)], " \t")
 		if len(content) > 0 {
 			left := len(line) - len(bytes.TrimLeft(line, " \t"))
@@ -255,10 +298,68 @@ func (b *mathBlockParser) Continue(node ast.Node, reader text.Reader, pc parser.
 
 func (b *mathBlockParser) Close(node ast.Node, reader text.Reader, pc parser.Context) {
 	n := node.(*mathBlockNode)
+	if n.multiLn && !n.closed {
+		// 所在的引用块、列表先于闭合符结束：Open 时看到的闭合符在容器外面，够不着，
+		// 同样还原成段落
+		if parent := n.Parent(); parent != nil {
+			parent.ReplaceChild(parent, n, n.toParagraph(reader.Source()))
+			return
+		}
+	}
 	if n.multiLn {
 		// 逐行收集的内容每行都带结尾换行，去掉末尾那个
 		n.tex = bytes.TrimRight(n.Lines().Value(reader.Source()), "\n")
 	}
+}
+
+// toParagraph 把没等到闭合符的公式块还原成普通段落：首行（定界符本身）加上已经
+// 收集到的行，原样作为段落的各行；行首空白、末行的行尾空白照普通段落裁掉。
+//
+// 行内解析器走到行尾时靠段里的换行符本身输出换行，所以除末行外每行的段都要把
+// 行尾换行符包进来。这个段落是替换进去的，不在已打开块的记录里，段落级的转换不会
+// 跑到它——首行一定是定界符，它不可能是只由链接引用定义组成的段落，无妨。
+func (n *mathBlockNode) toParagraph(source []byte) *ast.Paragraph {
+	lines := text.NewSegments()
+	lines.Append(n.opener)
+	for i := 0; i < n.Lines().Len(); i++ {
+		lines.Append(n.Lines().At(i))
+	}
+	// 容器结束前的空行也收在其中，不保留，否则段落结尾会多出一个换行
+	for lines.Len() > 1 {
+		last := lines.At(lines.Len() - 1)
+		if len(bytes.TrimSpace(source[last.Start:last.Stop])) > 0 {
+			break
+		}
+		lines.SetSliced(0, lines.Len()-1)
+	}
+	for i := 0; i < lines.Len(); i++ {
+		seg := lines.At(i)
+		seg.ForceNewline = false
+		seg = seg.TrimLeftSpace(source)
+		if i == lines.Len()-1 {
+			seg = seg.TrimRightSpace(source)
+		} else if seg.Start == seg.Stop || source[seg.Stop-1] != '\n' {
+			if nl := lineBreakLen(source[seg.Stop:]); nl > 0 {
+				seg = seg.WithStop(seg.Stop + nl)
+			}
+		}
+		lines.Set(i, seg)
+	}
+	para := ast.NewParagraph()
+	para.SetLines(lines)
+	para.SetBlankPreviousLines(n.HasBlankPreviousLines())
+	return para
+}
+
+// lineBreakLen 返回 b 开头的换行符长度：\r\n 为 2，\n 为 1，不是换行符则为 0。
+func lineBreakLen(b []byte) int {
+	switch {
+	case len(b) >= 2 && b[0] == '\r' && b[1] == '\n':
+		return 2
+	case len(b) >= 1 && b[0] == '\n':
+		return 1
+	}
+	return 0
 }
 
 // mathRenderer 把公式渲染成占位元素，源码同时写进 data-tex 与元素内容：
