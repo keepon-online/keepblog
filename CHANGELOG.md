@@ -12,6 +12,7 @@
 
 ### 安全
 - **修复 11 个可达依赖漏洞**：govulncheck 扫出 11 个影响调用路径的漏洞（stdlib net/http、x/net ×4、gorilla/websocket、x/text、quic-go ×2、goldmark、go-redis）与 2 个不可达漏洞（klauspost/compress）。工具链升至 go 1.27.4，x/net→v0.62.0、x/crypto→v0.59.0、x/text→v0.44.0、websocket→v1.5.3、goldmark→v1.8.7、go-redis→v9.23.0、quic-go→v0.65.0、klauspost/compress→v1.20.4，复扫归零。
+- **gorilla/websocket 升级至修复 GO-2026-6278 的版本**：v1.5.3 生成 WebSocket 帧掩码密钥时使用了密码学上不安全的随机数；该通告 2026-11-23 修订后才把 v1.5.3 列入受影响范围，master 的依赖漏洞扫描闸门自此失败。本项目只在服务端使用 WebSocket，掩码密钥在运行时不会生成，实际不可达——升级是为了让 `govulncheck` 恢复通过。上游尚无含修复的正式 tag，按通告给出的修复版本钉在 `v1.5.4-0.20240701034025-d67f41855da4`；已用真实握手测试对比升级前后行为一致。
 
 ### 新增
 - **前台渲染与编辑器预览对齐（编辑器优化第二阶段）**：编辑器里能写、预览正常，发布后却渲染错或原样显示的问题一并解决。
