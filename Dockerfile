@@ -24,7 +24,10 @@ RUN pnpm build
 # ================================
 # 阶段1: 构建 Go
 # ================================
-FROM golang:1.27.3-alpine AS builder
+# Go 版本不能低于 go.mod 的 go 指令，升级工具链时两处一起改：官方镜像默认
+# GOTOOLCHAIN=local，不会自动下载更新的工具链，版本落后时 go mod download 直接报错。
+# 镜像构建只在打 tag 时触发，master 上的 CI 发现不了
+FROM golang:1.27.4-alpine AS builder
 
 # 构建参数
 ARG VERSION
