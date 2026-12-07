@@ -8,7 +8,7 @@
 > 2026-09 起发版 tag 改用语义化版本号（形如 `v2.1.2`）。此前递增数字 tag 的对应关系：
 > v6=2.0.0、v7=2.0.1、v8=2.0.2、v9=2.1.0、v10=2.1.1。
 
-## [未发布]
+## [3.7.0] - 2026-12-07
 
 ### 安全
 - **修复 11 个可达依赖漏洞**：govulncheck 扫出 11 个影响调用路径的漏洞（stdlib net/http、x/net ×4、gorilla/websocket、x/text、quic-go ×2、goldmark、go-redis）与 2 个不可达漏洞（klauspost/compress）。工具链升至 go 1.27.4，x/net→v0.62.0、x/crypto→v0.59.0、x/text→v0.44.0、websocket→v1.5.3、goldmark→v1.8.7、go-redis→v9.23.0、quic-go→v0.65.0、klauspost/compress→v1.20.4，复扫归零。
