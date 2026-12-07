@@ -700,7 +700,7 @@ import {
   watch,
   onMounted,
   onBeforeUnmount,
-  nextTick
+  toRaw
 } from "vue";
 import { useRouter, useRoute, onBeforeRouteLeave } from "vue-router";
 import { ElMessageBox, type FormInstance, type FormRules } from "element-plus";
@@ -737,7 +737,10 @@ import { type ProofreadItem } from "@/utils/proofread";
 import {
   isConflictError,
   parseConflictVersion,
-  resolveSaveChannel
+  resolveDraftTakeover,
+  resolveSaveChannel,
+  toDraftOwnerLookup,
+  toDraftServerInfo
 } from "@/utils/serverDraft";
 import { slugify } from "@/utils/slug";
 
@@ -852,15 +855,20 @@ const slugChanged = computed(
 // 单选框在"草稿"时它本身就是保存草稿，所以快捷按钮不再重复出现
 const submitLabel = computed(() => {
   if (scheduleEnabled.value && scheduleTime.value) return "定时发布";
-  if (ruleForm.value.status !== 1) return "保存";
+  // 「保存草稿」进行期间主按钮显示"保存"。此前靠把单选框临时拨到"草稿"实现，
+  // 但那是一次程序性表单变更，会触发表单监听置位待落盘标记（挂起监听要靠
+  // nextTick 复位，多个保存窗口重叠时复位会被在途微任务甩到后面，挂起失效），
+  // 改为直接看保存中的标记，表单字段不再被程序拨动
+  if (saveDraftLoading.value || ruleForm.value.status !== 1) return "保存";
   // 选"公开"：文章此前已上线就是在更新，否则（新建或草稿）是在发布
   return loadedPublished.value === 1 ? "更新" : "发布";
 });
 
 // 「保存草稿」快捷按钮：只对尚未上线的文章、且单选框停在"公开"时有意义——
-// 一键存成草稿而不必先把单选框拨过去
+// 一键存成草稿而不必先把单选框拨过去；保存进行中先隐藏
 const showQuickSaveDraft = computed(
-  () => canSaveDraft.value && ruleForm.value.status === 1
+  () =>
+    canSaveDraft.value && !saveDraftLoading.value && ruleForm.value.status === 1
 );
 
 // 弹窗显隐控制
@@ -884,22 +892,38 @@ const previewLoading = ref(false);
 
 // ==================== Hooks 集成 ====================
 // 1. 草稿时光机
+// 本地草稿的键在新增页会话内必须稳定。此前直接传 currentPostId：建号后它从空变成数字
+// id，键随之从 new 切到 post-draft:<id>，而刷新后的新增页仍读 post-draft:new——记录里
+// 既没有文章 id，内容也停在建号前，显式保存清掉的也只是数字 id 那一份。编辑页不变
+const localDraftPostId = computed(() =>
+  routePostId.value ? currentPostId.value : undefined
+);
 const {
   draftSavedAtText,
   draftPending,
   historyModalVisible,
   revisionHistory,
+  persistDraftImmediately,
   persistDraftDebounced,
   markDraftDirty,
   flushDraftBeforeLeave,
   handleSaveDraft,
   tryRestoreDraft,
+  peekDraftServerInfo,
+  moveDraftToPost,
+  dropDraftServerInfo,
   clearDraft,
   openHistoryModal,
   restoreRevision: restoreRevisionFromSnapshot,
   deleteRevision,
   clearAllRevisions
-} = useDraftHistory(currentPostId, ruleForm, isEdit);
+} = useDraftHistory(localDraftPostId, ruleForm, isEdit, () =>
+  // 只有新增页的草稿记服务端草稿身份（"这份草稿属于哪篇自动保存建出的文章"），供下次
+  // 进入新增页时判断去向；编辑页的草稿按文章 id 分键，用不着
+  routePostId.value
+    ? undefined
+    : toDraftServerInfo(serverPostId.value, postVersion.value)
+);
 
 // 续写进行中不允许用快照覆盖正文
 const restoreRevision = (rev: DraftRevision) => {
@@ -1051,10 +1075,26 @@ const {
     !saveDraftLoading.value &&
     !previewLoading.value,
   applyPayload: applyServerDraftPayload,
+  // 自动保存被回"文章不存在"时，只有路由还停在新增页才作废 id、重新建稿
+  recreateOnPostGone: () => !routePostId.value,
   // 建号后把数字 id 回填表单：后续显式保存走更新通道时请求体能定位到文章，
   // 发布版本列表也要靠它拉取
-  onDraftCreated: info => {
+  onDraftCreated: async info => {
     ruleForm.value.postId = info.postId;
+    // 建号成功立刻把带着文章 id 的本地草稿落盘，不等防抖：否则建号后到下一次落盘
+    // 之间刷新页面，恢复出来的草稿没有 id，继续写又会建出一篇孤儿草稿
+    const persisted = await persistDraftImmediately(false);
+    if (!persisted) {
+      // IndexedDB 写失败时只提醒风险，不中断建号流程（文章号已经在服务端落定）
+      message("本地草稿保存失败，刷新后需从文章列表找回这篇草稿", {
+        type: "warning"
+      });
+    }
+  },
+  // 记住的文章已作废：表单 postId 与本地草稿记录里的 id 一并清掉，接着重新建号
+  onDraftForgotten: async () => {
+    ruleForm.value.postId = undefined;
+    await persistDraftImmediately(false);
   }
 });
 
@@ -1516,8 +1556,13 @@ const onUploadImg = async (files: File[], callback: (urls: string[]) => void) =>
   }
 };
 // ==================== 保存相关：统一请求与保存模式 ====================
-// 回填 postId/postSlug 会触发表单监听，期间挂起草稿自动保存（声明提前供 requestSave 引用）
+// 接管草稿跳编辑页期间挂起表单监听（redirectToPost 置位，跳转失败就地复位；
+// 不用 nextTick 复位——复位回调会排在在途微任务后面，把后设的挂起提前撕掉）。
+// 声明提前供 redirectToPost 引用
 let suppressDraftPersist = false;
+// 表单改动序号：表单监听里递增（程序性变更都不触发表单监听，不计入）。声明提前供
+// requestSave 引用：成功后用它判断请求期间作者有没有新的输入
+let formChangeSeq = 0;
 // mode 说明：
 // - normal：按表单当前选择落库（定时开关优先，其次"公开/草稿"单选）
 // - draft：强制 published=0，作为后台草稿保存，不碰发布时间
@@ -1605,6 +1650,8 @@ const requestSave = async (
   actionText: string,
   allowConflictRetry = true
 ) => {
+  // 提交那一刻的表单改动序号：payload 是此刻的快照，之后的新输入不在这次落库里
+  const seqAtSubmit = formChangeSeq;
   try {
     // 保存通道由"服务端草稿是否已建号 / 路由是否带 id"决定：
     // 新文章自动保存建号后，即使路由还是新增页也走更新，避免重复建文
@@ -1628,24 +1675,30 @@ const requestSave = async (
       return undefined;
     }
     await clearDraft();
+    // 请求期间没有新输入时，把待落盘标记一并清掉：排着的防抖定时器到点不再写、
+    // 随后跳转触发的离开守卫也不会把已提交的内容写回本地草稿（保存后跳转时路由
+    // 还没变，会写回 new 键）。期间有新输入则保留标记——那部分不在这次落库里，
+    // 仍要照常落盘
+    if (formChangeSeq === seqAtSubmit) {
+      draftPending.value = false;
+    }
     // 记住保存前的上线状态（喜报标题用），再把"已上线"标记对齐到这次落库的结果，
     // 同一次会话里继续编辑时按钮文案才会从"发布"变成"更新"
     wasLiveBeforeSave.value = loadedPublished.value === 1;
     loadedPublished.value = payload.published === 1 ? 1 : 0;
-    // 下面回填 postId/postSlug 会触发表单监听：先挂起草稿保存，否则刚提交的
-    // 内容又会被存成一份"未保存草稿"，下次进入时误提示恢复
-    suppressDraftPersist = true;
-    if (res.payload?.postId) ruleForm.value.postId = res.payload.postId;
-    if (res.payload?.postSlug) ruleForm.value.postSlug = res.payload.postSlug;
+    // 回填走 raw 对象：这是程序性账务，不该触发表单监听（否则刚提交的内容又会被
+    // 存成一份"未保存草稿"，下次进入时误提示恢复）。挂起监听再靠 nextTick 复位的
+    // 老办法在多个保存窗口重叠时会被在途微任务撕开（复位先于监听运行），raw 写
+    // 不触发响应式，别名输入框等由随后的 loading 翻转重渲染补上
+    const formRaw = toRaw(ruleForm.value);
+    if (res.payload?.postId) formRaw.postId = res.payload.postId;
+    if (res.payload?.postSlug) formRaw.postSlug = res.payload.postSlug;
     // 推进乐观锁基线，并把已保存内容登记为两个保存基线：
     // 服务端已清空工作草稿，自动保存不会对相同内容立刻再存一遍
     if (typeof res.payload?.version === "number") {
       postVersion.value = res.payload.version;
     }
     markExplicitSaved();
-    nextTick(() => {
-      suppressDraftPersist = false;
-    });
     const targetSlug =
       res.payload?.postSlug ||
       ruleForm.value.postSlug ||
@@ -1722,10 +1775,6 @@ const handleSaveAsDraft = async () => {
       return;
     }
     saveDraftLoading.value = true;
-    // 保存期间把单选框临时拨到"草稿"，落库的即是草稿态；完成后恢复作者的选择，
-    // 界面不跳变（按钮文案也不会停留在"保存草稿"）
-    const prevStatus = ruleForm.value.status;
-    ruleForm.value.status = 0;
     try {
       const res = await requestSave(buildSavePayload("draft"), "保存草稿");
       if (!res) return;
@@ -1744,7 +1793,10 @@ const handleSaveAsDraft = async () => {
         postPublishCelebrationVisible.value = true;
       }
     } finally {
-      ruleForm.value.status = prevStatus;
+      // 不拨动 ruleForm.status：落库内容由 buildSavePayload("draft") 硬性
+      // published=0 决定，单选框与按钮文案由 saveDraftLoading 驱动（见 submitLabel），
+      // 作者的选择全程原样。任何程序性拨动都会触发表单监听置位待落盘标记，
+      // 保存成功后的跳转离开守卫就会把已提交的内容写回 new 键
       saveDraftLoading.value = false;
     }
   });
@@ -1899,6 +1951,8 @@ watch(
   ruleForm,
   () => {
     if (suppressDraftPersist) return;
+    // 序号只在这里递增：显式保存成功后据此区分"请求期间的新输入"与提交时的内容
+    formChangeSeq++;
     markDraftDirty();
     persistDraftDebounced();
     markServerDraftDirty();
@@ -1920,8 +1974,104 @@ const onBeforeUnload = (event: BeforeUnloadEvent) => {
   event.returnValue = "";
 };
 
+/**
+ * 跳到文章编辑页。返回 false 表示跳转被拦下、组件还在，调用方按普通新增页继续
+ */
+const redirectToPost = async (postId: number): Promise<boolean> => {
+  // 本实例随即被编辑页替换，它的表单随之作废。先挂起表单监听，并清掉待落盘标记：
+  // 定去向要等一次取详情，这期间可能已经有输入把标记置位，离开守卫看到它就会把
+  // 当前表单写回 new 键
+  suppressDraftPersist = true;
+  draftPending.value = false;
+  let left = true;
+  try {
+    const failure = await router.replace({
+      name: "内容编辑",
+      params: { id: String(postId) }
+    });
+    left = !failure;
+  } catch (e) {
+    console.warn("[post-draft] 跳转编辑页失败", e);
+    left = false;
+  }
+  // 没跳走时组件还在：恢复表单监听。跳走的情况本实例随即销毁，不再动这个值
+  if (!left) suppressDraftPersist = false;
+  return left;
+};
+
+/**
+ * 新增页初始化时，给"本地草稿里记着服务端草稿身份"的草稿定去向。
+ *
+ * 身份只在新增页自动保存建号时随草稿记下，而新增页自己从不接回它，接回有两条路
+ * 会出事：
+ * - 「预览」在建号后跳到编辑页，这条路不清 post-draft:new；文章之后在编辑页发布，
+ *   清掉的只是 post-draft:<id>。若新增页接回这份记录里的 id，作者写的是新文章，
+ *   点「发布」却走更新通道，把那篇已发布的文章覆盖掉。
+ * - 新增页→预览→编辑页继续写（未保存的修改进了工作草稿）→关页签→再进新增页：
+ *   new 记录是预览前的旧快照，接回后自动保存立刻拿它覆盖工作草稿；较新的那份只在
+ *   post-draft:<id> 里，之后进编辑页还会因"早于服务端时间"被静默丢弃。
+ *
+ * 所以没保存过的草稿只能交给它所属文章的编辑页：那里进入时先弹「继续编辑 / 丢弃
+ * 修改」，再 tryRestoreDraft(工作草稿时间)，新旧对账已经做好，较新的本地内容最终会
+ * 胜出。其余三种去向都不接 id：过时的静默删除，文章已删的去掉失效身份后照常提示
+ * 恢复，取不到详情的原样保留。
+ *
+ * 返回 true 表示已经跳去编辑页，新增页不再初始化：formReady 保持 false，这个实例
+ * 不会自动保存，也不会往 new 键落盘
+ */
+const settleServerDraft = async (): Promise<boolean> => {
+  const info = await peekDraftServerInfo();
+  if (!info) return false;
+
+  let res: any = null;
+  let error: unknown = null;
+  try {
+    res = await getPost(info.serverPostId);
+  } catch (e) {
+    error = e;
+  }
+  if (error) {
+    console.warn("[post-draft] 读取草稿所属文章失败", error);
+  }
+
+  switch (resolveDraftTakeover(info, toDraftOwnerLookup(res, error))) {
+    case "edit-page": {
+      // 先挪后跳：草稿挪到 post-draft:<文章 id>（去掉 server），new 这份删掉，
+      // 没来得及自动保存的输入由编辑页的恢复提示接手
+      const movedTitle = await moveDraftToPost(info.serverPostId);
+      if (movedTitle === null) return false;
+      const left = await redirectToPost(info.serverPostId);
+      if (!left) {
+        // 跳转被拦下或失败：草稿已归属文章、new 已删，本实例按普通新增页继续。
+        // 明确指路，避免作者对着空表单再建一篇；不把记录挪回 new——挪回去
+        // 下次进入新增页又会走一遍接管
+        message(
+          `有一份没写完的草稿「${movedTitle}」已归属对应文章，可在文章列表里找到它继续编辑`,
+          { type: "warning" }
+        );
+      }
+      return left;
+    }
+    case "stale":
+      // 文章已发布或在别处被显式保存过：本地这份已过时，静默删除，不弹提示
+      await clearDraft();
+      return false;
+    case "post-gone":
+      // 文章已不存在：本地草稿是这份内容仅存的副本，去掉失效的身份后照常提示恢复
+      await dropDraftServerInfo();
+      return false;
+    default:
+      // 取不到详情：记录原样保留，照常提示恢复；同样不接 id
+      return false;
+  }
+};
+
 // 初始化数据
 const initData = async () => {
+  // 新增页先给记着服务端草稿身份的本地草稿定去向：需要交给编辑页时直接跳走，后面
+  // 的分类、标签、AI 状态都不必加载。新增页任何情况下都不自己接回文章 id，
+  // 原因见 settleServerDraft
+  if (!isEdit.value && (await settleServerDraft())) return;
   try {
     const [catRes, tagRes] = await Promise.all([
       getCategoryList(),

@@ -4,10 +4,16 @@ import { localForage } from "@/utils/localforage";
 import { message } from "@/utils/message";
 import { ElMessageBox } from "element-plus";
 import { useDebounceFn } from "@vueuse/core";
+import { readDraftServerInfo, type DraftServerInfo } from "@/utils/serverDraft";
 
 export interface PostDraft {
   ruleForm: any;
   savedAt: number;
+  /**
+   * 新增页自动保存建号后记下的服务端草稿身份，用来在下次进入新增页时判断这份草稿的
+   * 去向（交给所属文章的编辑页 / 已过时 / 文章已删）。旧记录与还没建号时没有这个字段
+   */
+  server?: DraftServerInfo;
 }
 
 export interface DraftRevision {
@@ -20,14 +26,22 @@ export interface DraftRevision {
   ruleForm: any;
 }
 
+/**
+ * @param getServerDraft 当前会话记住的服务端草稿身份（新增页自动保存建号后才有值），
+ *   每次落盘时写进记录。用取值函数而不是 Ref：它由编辑器在两个 hook 之间接线，
+ *   这里只要落盘那一刻的值
+ */
 export function useDraftHistory(
   postId: Ref<string | number | undefined>,
   ruleForm: Ref<any>,
-  isEdit: Ref<boolean>
+  isEdit: Ref<boolean>,
+  getServerDraft: () => DraftServerInfo | undefined = () => undefined
 ) {
-  const DRAFT_KEY = computed(
-    () => `post-draft:${postId.value ? String(postId.value) : "new"}`
-  );
+  // 本地草稿的键：新增页固定为 new，编辑页是文章 id。moveDraftToPost 要按别的文章
+  // 拼键，格式只在这里写一处
+  const draftKey = (id: string | number | undefined) =>
+    `post-draft:${id ? String(id) : "new"}`;
+  const DRAFT_KEY = computed(() => draftKey(postId.value));
   const REVISIONS_KEY = computed(
     () => `post-revisions:${postId.value ? String(postId.value) : "new"}`
   );
@@ -100,7 +114,8 @@ export function useDraftHistory(
       const snapshot = JSON.parse(JSON.stringify(ruleForm.value));
       await localForage().setItem<PostDraft>(DRAFT_KEY.value, {
         ruleForm: snapshot,
-        savedAt: Date.now()
+        savedAt: Date.now(),
+        server: getServerDraft()
       });
       draftSavedAt.value = Date.now();
 
@@ -126,6 +141,9 @@ export function useDraftHistory(
   // 最长 5s 必落盘一次，避免长时间流式输出期间草稿始终没有写入。
   const persistDraftDebounced = useDebounceFn(
     () => {
+      // 到点时没有待落盘标记就什么都不写：改动可能已随显式保存落库并被 clearDraft
+      // 清掉记录（编辑器在保存成功后清标记），再写会把已提交的内容写回旧键
+      if (!draftPending.value) return;
       // 内容太短不落盘时也要清掉待落盘标记，否则关闭页签会一直弹提示
       draftPending.value = false;
       if (!draftRestored.value) return;
@@ -221,6 +239,68 @@ export function useDraftHistory(
     }
   };
 
+  /**
+   * 不弹提示地读出本地草稿里记住的服务端草稿身份；没有草稿、没记身份或读取失败时
+   * 返回 null。新增页初始化时先看它，再决定要不要弹恢复提示
+   */
+  const peekDraftServerInfo = async (): Promise<DraftServerInfo | null> => {
+    try {
+      const draft = await localForage().getItem<PostDraft>(DRAFT_KEY.value);
+      if (!draft?.ruleForm) return null;
+      return readDraftServerInfo(draft.server);
+    } catch (e) {
+      console.warn("[post-draft] 读取草稿失败", e);
+      return null;
+    }
+  };
+
+  /**
+   * 把本地草稿挪到指定文章编辑页的键下：ruleForm 与 savedAt 原样保留，去掉 server，
+   * 并删掉当前键这份。目标键下可能已有编辑页写的更新的一份（预览后跳过去继续写），
+   * 那就留下更新的，只把当前键这份清掉。先写后删，中途失败时当前键这份还在，
+   * 下次进入新增页会重新决定去向。
+   * 返回挪走的草稿标题（接管跳转失败时给作者指路用）；没挪成时返回 null
+   */
+  const moveDraftToPost = async (postId: number): Promise<string | null> => {
+    const target = draftKey(postId);
+    try {
+      const draft = await localForage().getItem<PostDraft>(DRAFT_KEY.value);
+      if (!draft?.ruleForm) return null;
+      const title = draft.ruleForm.title || "未命名草稿";
+      const existing = await localForage().getItem<PostDraft>(target);
+      if (!existing?.ruleForm || existing.savedAt < draft.savedAt) {
+        await localForage().setItem<PostDraft>(target, {
+          ruleForm: draft.ruleForm,
+          savedAt: draft.savedAt
+        });
+      }
+      await localForage().removeItem(DRAFT_KEY.value);
+      return title;
+    } catch (e) {
+      console.warn("[post-draft] 转移草稿失败", e);
+      return null;
+    }
+  };
+
+  /**
+   * 本地草稿所属的文章已不存在：去掉记录里的服务端草稿身份后原样写回，之后它就是
+   * 一份普通的本地草稿，照常提示恢复（这份内容只剩这一个副本了）
+   */
+  const dropDraftServerInfo = async (): Promise<boolean> => {
+    try {
+      const draft = await localForage().getItem<PostDraft>(DRAFT_KEY.value);
+      if (!draft?.ruleForm) return false;
+      await localForage().setItem<PostDraft>(DRAFT_KEY.value, {
+        ruleForm: draft.ruleForm,
+        savedAt: draft.savedAt
+      });
+      return true;
+    } catch (e) {
+      console.warn("[post-draft] 更新草稿失败", e);
+      return false;
+    }
+  };
+
   const openHistoryModal = async () => {
     await loadRevisions();
     historyModalVisible.value = true;
@@ -280,6 +360,9 @@ export function useDraftHistory(
     flushDraftBeforeLeave,
     handleSaveDraft,
     tryRestoreDraft,
+    peekDraftServerInfo,
+    moveDraftToPost,
+    dropDraftServerInfo,
     clearDraft,
     openHistoryModal,
     closeHistoryModal,
